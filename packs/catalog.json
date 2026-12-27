@@ -1,0 +1,43 @@
+{
+  "version": 1,
+  "packs": [
+    {
+      "id": "gemini-neko-anim",
+      "name": "Gemini-chan (Animated)",
+      "description": "11 animated neko Gemini-chan poses (blinking, wagging tail, glowing MacBook, floating Zzz, headpats & hearts, star cookie chewing).",
+      "files": [
+        "pack.json",
+        "background_sheet_24f_12fps.png",
+        "coding_sheet_24f_12fps.png",
+        "done_sheet_24f_12fps.png",
+        "eating_sheet_24f_12fps.png",
+        "error_sheet_24f_12fps.png",
+        "idle_lie_sheet_24f_12fps.png",
+        "idle_peek_sheet_24f_10fps.png",
+        "idle_sit_sheet_24f_10fps.png",
+        "petting_sheet_24f_12fps.png",
+        "sleeping_sheet_32f_10fps.png",
+        "thinking_sheet_24f_12fps.png"
+      ]
+    },
+    {
+      "id": "gemini-neko",
+      "name": "Gemini-chan (Static)",
+      "description": "Lightweight static PNG pack with all 11 neko Gemini-chan poses (~1.2 MB total).",
+      "files": [
+        "pack.json",
+        "background.png",
+        "coding.png",
+        "done.png",
+        "eating.png",
+        "error.png",
+        "idle_lie.png",
+        "idle_peek.png",
+        "idle_sit.png",
+        "petting.png",
+        "sleeping.png",
+        "thinking.png"
+      ]
+    }
+  ]
+}

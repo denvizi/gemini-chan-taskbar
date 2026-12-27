@@ -1,0 +1,37 @@
+{
+  "id": "gemini-neko",
+  "name": "Gemini-chan",
+  "models": [
+    "gemini",
+    "neon",
+    "carbon",
+    "helium",
+    "hydrogen",
+    "orchestrator"
+  ],
+  "priority": 10,
+  "peekScale": 0.84,
+  "defaultFps": 12,
+  "idlePoses": [
+    "idle_peek",
+    "idle_lie",
+    "idle_sit"
+  ],
+  "phrases": {
+    "pet1": "Purr~ ♥",
+    "pet2": "+12 mood · +8 XP",
+    "feed1": "Nom-nom! ★",
+    "feed2": "+25 hunger · +10 XP",
+    "welcome1": "Welcome back! ★",
+    "welcome2": "Launching Antigravity…",
+    "back1": "I'm back! ★",
+    "back2": "Ready to help",
+    "swap1": "Gemini-chan ★",
+    "swap2": "Static pack active"
+  },
+  "starColors": [
+    "#3AC8FF",
+    "#7A68FF",
+    "#DA69FF"
+  ]
+}

@@ -1,0 +1,6 @@
+{
+  "name": "gemini-taskbar-pet",
+  "displayName": "Gemini-chan Taskbar Pet",
+  "version": "1.0.0",
+  "description": "Синхронизирует статус Antigravity, живую квоту и прогресс Тамагочи с нативным Windhawk-виджетом Gemini-chan на панели задач Windows 11."
+}
