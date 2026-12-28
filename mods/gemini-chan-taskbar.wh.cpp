@@ -2,7 +2,7 @@
 // @id              gemini-chan-taskbar
 // @name            Gemini-chan Taskbar Pet
 // @description     Animated anime neko companion on the Windows 11 taskbar with Tamagotchi interactions, downloadable character packs, and optional Antigravity AI status & quota.
-// @version         1.6.5
+// @version         1.6.6
 // @author          denvizi
 // @github          https://github.com/denvizi
 // @homepage        https://github.com/denvizi/gemini-chan-taskbar
@@ -293,6 +293,7 @@ struct PackMeta {
     };
     std::unordered_map<std::wstring, int> poseFps;
     std::unordered_map<std::wstring, std::pair<int, int>> poseSheets;
+    std::unordered_map<std::wstring, double> poseBubbleTrim;
 };
 
 struct AgentStateData {
@@ -1635,6 +1636,23 @@ PackMeta ParsePackManifest(const std::wstring& id, const std::wstring& dirPath) 
             } else {
                 pos = q2 + 1;
             }
+        }
+    }
+
+    // Optional poseBubbleTrim: { "idle_lie": 0.22, "sleeping": 0.10 }
+    // Lets non-obstructive overhangs (e.g. cat tail, floating Zzz) overlap into bubble margin cleanly.
+    std::string pbt = ExtractJsonBlock(txt, "poseBubbleTrim", '{', '}');
+    if (!pbt.empty()) {
+        size_t pos = 1;
+        while (pos < pbt.size()) {
+            size_t q1 = pbt.find('"', pos);
+            if (q1 == std::string::npos) break;
+            size_t q2 = pbt.find('"', q1 + 1);
+            if (q2 == std::string::npos) break;
+            std::string k = pbt.substr(q1 + 1, q2 - q1 - 1);
+            double val = ExtractJsonDouble(pbt.substr(q1), k.c_str(), -1.0);
+            if (val >= 0.0) m.poseBubbleTrim[Utf8ToWide(k)] = std::clamp(val, 0.0, 0.45);
+            pos = q2 + 1;
         }
     }
 
@@ -3130,9 +3148,19 @@ void RenderOverlayPose(const std::wstring& poseKey, double bounceLogicalY) {
     if (poseKey == L"idle_peek") logicalH = std::max(44.0, std::round(logicalH * g_activePack.peekScale));
     double logicalW = std::round(logicalH * aspect);
 
-    // Sync XAML hitbox width smoothly so speech bubble always sits right next to Gemini-chan
+    // Sync XAML hitbox width smoothly so speech bubble always sits snug right next to Gemini-chan
+    // (respecting optional right-side safe overhang trim for tails / floating Zzz / hearts!)
     if (g_petBox) {
-        double boxW = std::max(56.0, logicalW + 4.0);
+        double trimFrac = 0.0;
+        auto trimIt = g_activePack.poseBubbleTrim.find(poseKey);
+        if (trimIt != g_activePack.poseBubbleTrim.end()) {
+            trimFrac = std::clamp(trimIt->second, 0.0, 0.45);
+        } else if (poseKey == L"idle_lie") {
+            trimFrac = 0.21;
+        } else if (poseKey == L"sleeping") {
+            trimFrac = 0.08;
+        }
+        double boxW = std::max(56.0, std::round(logicalW * (1.0 - trimFrac)) + 2.0);
         double curW = g_petBox.Width();
         if (std::isnan(curW)) {
             g_currentPetBoxWidth = boxW;

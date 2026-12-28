@@ -17,6 +17,11 @@
     "idle_lie",
     "idle_sit"
   ],
+  "poseBubbleTrim": {
+    "idle_lie": 0.23,
+    "sleeping": 0.11,
+    "petting": 0.07
+  },
   "phrases": {
     "pet1": "Purr~ ♥",
     "pet2": "+12 mood · +8 XP",
