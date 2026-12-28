@@ -64,6 +64,7 @@ All files are loaded via in-memory `SHCreateMemStream` into standalone ARGB bitm
 
 - `models`: Case-insensitive substrings matched against the active Antigravity model name when `characterPack` is set to `auto`.
 - `priority`: Higher priority wins when multiple packs match the same model.
+- `phrases_ru`: Optional Russian localization block with the same keys as `phrases`, automatically selected when Windows/mod UI language is Russian.
 - `poseFps`: Optional per-pose FPS override map, e.g. `{ "sleeping": 10, "coding": 12 }`.
 - `poseSheets`: Optional explicit sprite-sheet frame counts, e.g. `{ "coding": { "frames": 24, "fps": 12 } }`.
 

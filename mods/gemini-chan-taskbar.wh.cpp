@@ -2,7 +2,7 @@
 // @id              gemini-chan-taskbar
 // @name            Gemini-chan Taskbar Pet
 // @description     Animated anime neko companion on the Windows 11 taskbar with Tamagotchi interactions, downloadable character packs, and optional Antigravity AI status & quota.
-// @version         1.6.2
+// @version         1.6.3
 // @author          denvizi
 // @github          https://github.com/denvizi
 // @homepage        https://github.com/denvizi/gemini-chan-taskbar
@@ -272,6 +272,16 @@ struct PackMeta {
     std::wstring back2 = L"Ready to help";
     std::wstring swap1;
     std::wstring swap2;
+    std::wstring ruPet1 = L"Мурр~ ♥";
+    std::wstring ruPet2 = L"+12 настроя · +8 XP";
+    std::wstring ruFeed1 = L"Ням-ням! ★";
+    std::wstring ruFeed2 = L"+25 сытости · +10 XP";
+    std::wstring ruWelcome1 = L"С возвращением! ★";
+    std::wstring ruWelcome2 = L"Запускаю Antigravity…";
+    std::wstring ruBack1 = L"Я снова тут! ★";
+    std::wstring ruBack2 = L"Готова помогать";
+    std::wstring ruSwap1;
+    std::wstring ruSwap2;
     Gdiplus::Color starColors[3] = {
         Gdiplus::Color(255, 58, 200, 255),
         Gdiplus::Color(255, 122, 104, 255),
@@ -513,6 +523,10 @@ bool UseRussianUi() {
 
 std::wstring Tr(const wchar_t* en, const wchar_t* ru) {
     return UseRussianUi() ? std::wstring(ru) : std::wstring(en);
+}
+
+std::wstring PackPhrase(const std::wstring& en, const std::wstring& ru) {
+    return (UseRussianUi() && !ru.empty()) ? ru : en;
 }
 
 bool EnsureDirectoryRecursive(const std::wstring& dir) {
@@ -1012,15 +1026,15 @@ void ApplyTamagotchiAction(bool isFeed) {
         g_tamaData.xp += 10;
         g_tamaData.feeds += 1;
         g_overridePose = L"eating";
-        g_overrideMsg1 = g_activePack.feed1;
-        g_overrideMsg2 = g_activePack.feed2;
+        g_overrideMsg1 = PackPhrase(g_activePack.feed1, g_activePack.ruFeed1);
+        g_overrideMsg2 = PackPhrase(g_activePack.feed2, g_activePack.ruFeed2);
     } else {
         g_tamaData.mood = std::clamp(g_tamaData.mood + 12, 0, 100);
         g_tamaData.xp += 8;
         g_tamaData.pets += 1;
         g_overridePose = L"petting";
-        g_overrideMsg1 = g_activePack.pet1;
-        g_overrideMsg2 = g_activePack.pet2;
+        g_overrideMsg1 = PackPhrase(g_activePack.pet1, g_activePack.ruPet1);
+        g_overrideMsg2 = PackPhrase(g_activePack.pet2, g_activePack.ruPet2);
     }
 
     g_tamaData.xpNext = 100 + (g_tamaData.level - 1) * 50;
@@ -1563,6 +1577,24 @@ PackMeta ParsePackManifest(const std::wstring& id, const std::wstring& dirPath) 
         getP("swap2", m.swap2);
     }
 
+    std::string phrRu = ExtractJsonBlock(txt, "phrases_ru", '{', '}');
+    if (!phrRu.empty()) {
+        auto getRu = [&](const char* k, std::wstring& dst) {
+            auto v = ExtractJsonString(phrRu, k);
+            if (!v.empty()) dst = v;
+        };
+        getRu("pet1", m.ruPet1);
+        getRu("pet2", m.ruPet2);
+        getRu("feed1", m.ruFeed1);
+        getRu("feed2", m.ruFeed2);
+        getRu("welcome1", m.ruWelcome1);
+        getRu("welcome2", m.ruWelcome2);
+        getRu("back1", m.ruBack1);
+        getRu("back2", m.ruBack2);
+        getRu("swap1", m.ruSwap1);
+        getRu("swap2", m.ruSwap2);
+    }
+
     // Optional poseFps: { "coding": 12, ... }
     std::string pf = ExtractJsonBlock(txt, "poseFps", '{', '}');
     if (!pf.empty()) {
@@ -2026,8 +2058,10 @@ void ResolveAndActivatePack(const std::wstring& modelStr, const std::wstring& fo
             g_swapAnimActive = true;
             g_swapAnimStartTick = GetTickCount64();
             if (!g_agentState.active) {
-                g_overrideMsg1 = chosen->swap1.empty() ? chosen->name : chosen->swap1;
-                g_overrideMsg2 = chosen->swap2.empty() ? modelStr : chosen->swap2;
+                std::wstring s1 = PackPhrase(chosen->swap1, chosen->ruSwap1);
+                std::wstring s2 = PackPhrase(chosen->swap2, chosen->ruSwap2);
+                g_overrideMsg1 = s1.empty() ? chosen->name : s1;
+                g_overrideMsg2 = s2.empty() ? modelStr : s2;
                 g_overrideMsgUntil = g_swapAnimStartTick + 2400ULL;
             }
             if (g_animTimer && !g_animTimer.IsEnabled()) g_animTimer.Start();
@@ -2476,17 +2510,23 @@ void DrawGeminiStar(Gdiplus::Graphics& g, float cx, float cy, float radius, floa
     if (radius < 1.0f || alpha <= 0.01f) return;
     alpha = std::clamp(alpha, 0.0f, 1.0f);
 
-    // Outer radial glow halo
-    for (int i = 2; i >= 1; --i) {
-        float gr = radius * (1.25f + i * 0.32f + glowBoost * 0.25f);
+    // Sleek, tight radial glow with smooth exponential falloff to 0 alpha well before canvas bounds (never clips into a square!)
+    {
+        float gr = radius * (1.28f + glowBoost * 0.16f);
         Gdiplus::GraphicsPath gp;
         gp.AddEllipse(cx - gr, cy - gr, gr * 2.0f, gr * 2.0f);
         Gdiplus::PathGradientBrush pgb(&gp);
-        BYTE ga = static_cast<BYTE>(std::clamp((68.0f + glowBoost * 75.0f) * alpha / i, 0.0f, 220.0f));
-        pgb.SetCenterColor(Gdiplus::Color(ga, 128, 130, 255));
-        Gdiplus::Color surr(0, 80, 140, 255);
-        int cnt = 1;
-        pgb.SetSurroundColors(&surr, &cnt);
+        float maxA = std::clamp((52.0f + glowBoost * 56.0f) * alpha, 0.0f, 150.0f);
+        Gdiplus::Color cMid = g_activePack.starColors[1];
+        // PathGradientBrush interpolation: position 0.0 = outer edge, 1.0 = center
+        Gdiplus::Color glowCols[4] = {
+            Gdiplus::Color(0, cMid.GetR(), cMid.GetG(), cMid.GetB()),
+            Gdiplus::Color(static_cast<BYTE>(maxA * 0.12f), cMid.GetR(), cMid.GetG(), cMid.GetB()),
+            Gdiplus::Color(static_cast<BYTE>(maxA * 0.48f), cMid.GetR(), cMid.GetG(), cMid.GetB()),
+            Gdiplus::Color(static_cast<BYTE>(maxA), 145, 165, 255)
+        };
+        Gdiplus::REAL glowPos[4] = {0.0f, 0.38f, 0.72f, 1.0f};
+        pgb.SetInterpolationColors(glowCols, glowPos, 4);
         g.FillPath(&pgb, &gp);
     }
 
@@ -2594,18 +2634,23 @@ void RenderCollapsedGeminiStar() {
     RECT tbRect{};
     if (!GetWindowRect(g_taskbarWindow, &tbRect)) return;
     int tbPhysH = std::max(36, static_cast<int>(tbRect.bottom - tbRect.top));
-    int canvasPhys = std::max(tbPhysH, static_cast<int>(std::round(56.0 * scale)));
-    int physX = tbRect.left + static_cast<int>(std::round(cfg.leftOffset * scale));
-    int physY = tbRect.bottom - tbPhysH / 2 - canvasPhys / 2;
+    int starSlotPhys = std::max(tbPhysH, static_cast<int>(std::round(56.0 * scale)));
+    int pad = static_cast<int>(std::round(18.0 * scale));
+    int leftOffsetPhys = static_cast<int>(std::round(cfg.leftOffset * scale));
+    int padLeft = std::min(pad, std::max(0, leftOffsetPhys));
+    int canvasW = starSlotPhys + padLeft + pad;
+    int canvasH = starSlotPhys + pad * 2;
+    int physX = tbRect.left + leftOffsetPhys - padLeft;
+    int physY = tbRect.bottom - tbPhysH / 2 - canvasH / 2;
 
     float breath = 1.0f + 0.045f * static_cast<float>(std::sin(g_starBreathPhase));
     float hoverScale = 1.0f + 0.16f * static_cast<float>(g_starHoverAnim);
     float angle = 15.0f * static_cast<float>(g_starHoverAnim);
     float baseR = static_cast<float>(16.5 * scale) * breath * hoverScale;
-    float cx = canvasPhys * 0.5f;
-    float cy = canvasPhys * 0.5f;
+    float cx = static_cast<float>(padLeft) + starSlotPhys * 0.5f;
+    float cy = canvasH * 0.5f;
 
-    CommitOverlayCanvas(physX, physY, canvasPhys, canvasPhys, [&](Gdiplus::Graphics& g) {
+    CommitOverlayCanvas(physX, physY, canvasW, canvasH, [&](Gdiplus::Graphics& g) {
         DrawGeminiStar(g, cx, cy, baseR, angle, 1.0f, static_cast<float>(g_starHoverAnim) * 0.7f);
     });
     g_lastOverlayPose = L"__star__";
@@ -2915,16 +2960,17 @@ void StartExpandAnimation(bool triggerLaunch) {
         g_launchGraceUntil = nowTick + 18000ULL;
         if (!IsAntigravityRunning()) {
             LaunchAntigravityApp();
-            g_overrideMsg1 = g_activePack.welcome1;
-            g_overrideMsg2 = g_activePack.welcome2;
+            g_overrideMsg1 = PackPhrase(g_activePack.welcome1, g_activePack.ruWelcome1);
+            g_overrideMsg2 = PackPhrase(g_activePack.welcome2, g_activePack.ruWelcome2);
             g_overrideMsgUntil = nowTick + 5000ULL;
         } else {
-            g_overrideMsg1 = g_activePack.back1;
-            g_overrideMsg2 = g_activePack.back2;
+            g_overrideMsg1 = PackPhrase(g_activePack.back1, g_activePack.ruBack1);
+            g_overrideMsg2 = PackPhrase(g_activePack.back2, g_activePack.ruBack2);
             g_overrideMsgUntil = nowTick + 2600ULL;
         }
     } else {
-        g_overrideMsg1 = g_activePack.swap1.empty() ? Tr(L"Antigravity started! ★", L"Antigravity запущен! ★") : g_activePack.swap1;
+        std::wstring s1 = PackPhrase(g_activePack.swap1, g_activePack.ruSwap1);
+        g_overrideMsg1 = s1.empty() ? Tr(L"Antigravity started! ★", L"Antigravity запущен! ★") : s1;
         g_overrideMsg2 = Tr(L"Welcome back~", L"С возвращением~");
         g_overrideMsgUntil = nowTick + 3200ULL;
     }

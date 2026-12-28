@@ -1,22 +1,11 @@
 {
   "id": "gemini-neko",
   "name": "Gemini-chan",
-  "models": [
-    "gemini",
-    "neon",
-    "carbon",
-    "helium",
-    "hydrogen",
-    "orchestrator"
-  ],
+  "models": ["gemini", "neon", "carbon", "helium", "hydrogen", "orchestrator"],
   "priority": 10,
   "peekScale": 0.84,
-  "defaultFps": 12,
-  "idlePoses": [
-    "idle_peek",
-    "idle_lie",
-    "idle_sit"
-  ],
+  "defaultFps": 10,
+  "idlePoses": ["idle_peek", "idle_lie", "idle_sit"],
   "phrases": {
     "pet1": "Purr~ ♥",
     "pet2": "+12 mood · +8 XP",
@@ -29,9 +18,17 @@
     "swap1": "Gemini-chan ★",
     "swap2": "Static pack active"
   },
-  "starColors": [
-    "#3AC8FF",
-    "#7A68FF",
-    "#DA69FF"
-  ]
+  "phrases_ru": {
+    "pet1": "Мурр~ ♥",
+    "pet2": "+12 настроя · +8 XP",
+    "feed1": "Ням-ням! ★",
+    "feed2": "+25 сытости · +10 XP",
+    "welcome1": "С возвращением! ★",
+    "welcome2": "Запускаю Antigravity…",
+    "back1": "Я снова тут! ★",
+    "back2": "Готова помогать",
+    "swap1": "Gemini-chan ★",
+    "swap2": "Статичный пак активен"
+  },
+  "starColors": ["#3AC8FF", "#7A68FF", "#DA69FF"]
 }
