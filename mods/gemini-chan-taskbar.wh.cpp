@@ -2,7 +2,7 @@
 // @id              gemini-chan-taskbar
 // @name            Gemini-chan Taskbar Pet
 // @description     Animated anime neko companion on the Windows 11 taskbar with Tamagotchi interactions, downloadable character packs, and optional Antigravity AI status & quota.
-// @version         1.6.1
+// @version         1.6.2
 // @author          denvizi
 // @github          https://github.com/denvizi
 // @homepage        https://github.com/denvizi/gemini-chan-taskbar
@@ -417,6 +417,7 @@ bool g_petBoxHovered = false;
 bool g_bubbleHovered = false;
 bool g_actionsMode = false;
 uint64_t g_actionsLeaveTick = 0;
+uint64_t g_wakeUntilTick = 0;
 
 bool IsPetHovered() {
     return g_overlayHovered || g_petBoxHovered;
@@ -1043,6 +1044,7 @@ void ApplyTamagotchiAction(bool isFeed) {
     uint64_t tick = GetTickCount64();
     g_overridePoseUntil = tick + 4200ULL;
     g_overrideMsgUntil = tick + 2600ULL;
+    g_wakeUntilTick = tick + 15000ULL;
 }
 
 // ---------------- Taskbar XAML Discovery (Win11) ----------------
@@ -3431,9 +3433,13 @@ void UpdateVisuals() {
         statusL1 = g_agentState.line1.empty() ? Tr(L"Error!", L"Ошибка!") : g_agentState.line1;
         statusL2 = g_agentState.line2;
     } else {
-        // Idle or sleeping
+        // Idle or sleeping (10s wake-up cooldown after hover/interaction prevents sleep-hover oscillation!)
+        if (IsPetHovered() || g_bubbleHovered || g_actionsMode) {
+            g_wakeUntilTick = nowTick + 10000ULL;
+        }
+        bool awakeHold = (nowTick < g_wakeUntilTick) || IsPetHovered() || g_bubbleHovered || g_actionsMode;
         int64_t sleepMs = static_cast<int64_t>(cfg.sleepMinutes) * 60000LL;
-        if (g_agentState.updatedAtMs > 0 && ageMs > sleepMs && !IsPetHovered() && !g_bubbleHovered) {
+        if (g_agentState.updatedAtMs > 0 && ageMs > sleepMs && !awakeHold) {
             effectivePose = L"sleeping";
         } else {
             if (g_lastIdleSwitchTick == 0) g_lastIdleSwitchTick = nowTick;
@@ -3490,14 +3496,14 @@ void UpdateVisuals() {
         RenderOverlayPose(effectivePose, dy);
     }
 
-    // Hover state machine for actions mode (grace period 380ms when moving pet -> bubble)
+    // Hover state machine for actions mode (grace period 520ms when moving pet -> bubble or near animated tail)
     if (petHov) {
         g_actionsMode = true;
         g_actionsLeaveTick = 0;
     } else if (g_actionsMode && !g_bubbleHovered) {
         if (g_actionsLeaveTick == 0) {
             g_actionsLeaveTick = nowTick;
-        } else if (nowTick - g_actionsLeaveTick > 380ULL) {
+        } else if (nowTick - g_actionsLeaveTick > 520ULL) {
             g_actionsMode = false;
             g_actionsLeaveTick = 0;
         }
