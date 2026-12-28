@@ -2,7 +2,7 @@
 // @id              gemini-chan-taskbar
 // @name            Gemini-chan Taskbar Pet
 // @description     Animated anime neko companion on the Windows 11 taskbar with Tamagotchi interactions, downloadable character packs, and optional Antigravity AI status & quota.
-// @version         1.6.0
+// @version         1.6.1
 // @author          denvizi
 // @github          https://github.com/denvizi
 // @homepage        https://github.com/denvizi/gemini-chan-taskbar
@@ -93,8 +93,18 @@ A native XAML + layered GDI+ animated companion sitting on the empty left side o
 - characterPack: auto
   $name: Active character pack
   $name:ru: Активный пак персонажа
-  $description: auto selects by active model or highest priority; or enter a pack folder ID.
-  $description:ru: auto — автовыбор по модели или приоритету; либо имя папки пака.
+  $description: Choose an installed character pack, or use auto to select by model / priority.
+  $description:ru: Выбери установленный пак персонажа или auto (автовыбор по модели и приоритету).
+  $options:
+  - auto: Auto (by model / priority)
+  - gemini-neko-anim: Gemini-chan (Animated)
+  - gemini-neko: Gemini-chan (Static)
+  - custom: Custom pack ID (enter below)
+- customCharacterPack: ""
+  $name: Custom pack folder ID
+  $name:ru: Имя папки кастомного пака
+  $description: Used only when "Active character pack" is set to Custom.
+  $description:ru: Используется только если в списке выше выбрано Custom.
 - packs:
   - repoBaseUrl: https://raw.githubusercontent.com/denvizi/gemini-chan-taskbar/main
     $name: Pack repository base URL
@@ -645,6 +655,14 @@ void LoadSettings() {
     if (PCWSTR packSetting = Wh_GetStringSetting(L"characterPack")) {
         s.characterPack = packSetting;
         Wh_FreeStringSetting(packSetting);
+    }
+    if (_wcsicmp(s.characterPack.c_str(), L"custom") == 0) {
+        std::wstring customId;
+        if (PCWSTR cp = Wh_GetStringSetting(L"customCharacterPack")) {
+            customId = cp;
+            Wh_FreeStringSetting(cp);
+        }
+        s.characterPack = customId.empty() ? L"auto" : customId;
     }
     if (s.characterPack.empty()) s.characterPack = L"auto";
     if (PCWSTR repoUrl = Wh_GetStringSetting(L"packs.repoBaseUrl")) {
