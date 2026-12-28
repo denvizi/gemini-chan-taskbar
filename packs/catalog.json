@@ -21,6 +21,25 @@
       ]
     },
     {
+      "id": "gemini-pixel",
+      "name": "Gemini-chan (16-bit Pixel)",
+      "description": "Authentic 16-bit SNES/GBA retro pixel-art Tamagotchi pack with 11 animated poses (~380 KB total).",
+      "files": [
+        "pack.json",
+        "background_sheet_16f_8fps.png",
+        "coding_sheet_16f_8fps.png",
+        "done_sheet_16f_8fps.png",
+        "eating_sheet_16f_8fps.png",
+        "error_sheet_16f_10fps.png",
+        "idle_lie_sheet_16f_8fps.png",
+        "idle_peek_sheet_16f_8fps.png",
+        "idle_sit_sheet_16f_8fps.png",
+        "petting_sheet_16f_8fps.png",
+        "sleeping_sheet_24f_8fps.png",
+        "thinking_sheet_16f_8fps.png"
+      ]
+    },
+    {
       "id": "gemini-neko",
       "name": "Gemini-chan (Static)",
       "description": "Lightweight static PNG pack with all 11 neko Gemini-chan poses (~1.2 MB total).",

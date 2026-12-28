@@ -2,7 +2,7 @@
 // @id              gemini-chan-taskbar
 // @name            Gemini-chan Taskbar Pet
 // @description     Animated anime neko companion on the Windows 11 taskbar with Tamagotchi interactions, downloadable character packs, and optional Antigravity AI status & quota.
-// @version         1.6.3
+// @version         1.6.4
 // @author          denvizi
 // @github          https://github.com/denvizi
 // @homepage        https://github.com/denvizi/gemini-chan-taskbar
@@ -98,6 +98,7 @@ A native XAML + layered GDI+ animated companion sitting on the empty left side o
   $options:
   - auto: Auto (by model / priority)
   - gemini-neko-anim: Gemini-chan (Animated)
+  - gemini-pixel: Gemini-chan (16-bit Pixel)
   - gemini-neko: Gemini-chan (Static)
   - custom: Custom pack ID (enter below)
 - customCharacterPack: ""
@@ -118,6 +119,7 @@ A native XAML + layered GDI+ animated companion sitting on the empty left side o
     $description:ru: Выбери, какой пак скачать с GitHub при включении переключателя ниже.
     $options:
     - gemini-neko-anim: Gemini-chan (Animated)
+    - gemini-pixel: Gemini-chan (16-bit Pixel)
     - gemini-neko: Gemini-chan (Static)
     - all: All packs from catalog
   - downloadNow: false

@@ -1,0 +1,49 @@
+{
+  "id": "gemini-pixel",
+  "name": "Gemini-chan (16-bit Pixel)",
+  "models": [
+    "gemini",
+    "neon",
+    "carbon",
+    "helium",
+    "hydrogen",
+    "orchestrator"
+  ],
+  "priority": 12,
+  "peekScale": 0.84,
+  "defaultFps": 8,
+  "idlePoses": [
+    "idle_peek",
+    "idle_lie",
+    "idle_sit"
+  ],
+  "phrases": {
+    "pet1": "Purr~ ♥ [16-bit]",
+    "pet2": "+12 mood · +8 XP",
+    "feed1": "Nom-nom! ★",
+    "feed2": "+25 hunger · +10 XP",
+    "welcome1": "Player 1 Ready! ★",
+    "welcome2": "Launching Antigravity…",
+    "back1": "Back online! ★",
+    "back2": "Ready to help",
+    "swap1": "Gemini-chan (16-bit) ★",
+    "swap2": "Retro pixel pack active"
+  },
+  "phrases_ru": {
+    "pet1": "Мурр~ ♥ [16-bit]",
+    "pet2": "+12 настроя · +8 XP",
+    "feed1": "Ням-ням! ★",
+    "feed2": "+25 сытости · +10 XP",
+    "welcome1": "Игрок 1 готов! ★",
+    "welcome2": "Запускаю Antigravity…",
+    "back1": "Я снова тут! ★",
+    "back2": "Готова помогать",
+    "swap1": "Gemini-chan (16-bit) ★",
+    "swap2": "Ретро пиксель-пак активен"
+  },
+  "starColors": [
+    "#3CE6FF",
+    "#7B68FF",
+    "#FF6BE6"
+  ]
+}
