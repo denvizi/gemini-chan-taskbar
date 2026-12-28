@@ -2,6 +2,25 @@
   "version": 1,
   "packs": [
     {
+      "id": "gemini-neko-veo",
+      "name": "Gemini-chan (Veo Live2D GIF)",
+      "description": "11 studio-smooth 8-second looping transparent GIFs generated with Veo 3.1 Lite.",
+      "files": [
+        "pack.json",
+        "background.gif",
+        "coding.gif",
+        "done.gif",
+        "eating.gif",
+        "error.gif",
+        "idle_lie.gif",
+        "idle_peek.gif",
+        "idle_sit.gif",
+        "petting.gif",
+        "sleeping.gif",
+        "thinking.gif"
+      ]
+    },
+    {
       "id": "gemini-neko-anim",
       "name": "Gemini-chan (Animated)",
       "description": "11 animated neko Gemini-chan poses (blinking, wagging tail, glowing MacBook, floating Zzz, headpats & hearts, star cookie chewing).",
