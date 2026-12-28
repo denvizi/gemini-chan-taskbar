@@ -2,7 +2,7 @@
 // @id              gemini-chan-taskbar
 // @name            Gemini-chan Taskbar Pet
 // @description     Animated anime neko companion on the Windows 11 taskbar with Tamagotchi interactions, downloadable character packs, and optional Antigravity AI status & quota.
-// @version         1.6.6
+// @version         1.6.7
 // @author          denvizi
 // @github          https://github.com/denvizi
 // @homepage        https://github.com/denvizi/gemini-chan-taskbar
@@ -257,6 +257,14 @@ struct PoseAnim {
     int height = 0;
 };
 
+struct PoseLayout {
+    double scale = 1.0;
+    double dx = 0.0;
+    double dy = 0.0;
+    double bubbleDx = 0.0;
+    bool hasBubbleDx = false;
+};
+
 struct PackMeta {
     std::wstring id = L"gemini-neko";
     std::wstring dirPath;
@@ -294,6 +302,8 @@ struct PackMeta {
     std::unordered_map<std::wstring, int> poseFps;
     std::unordered_map<std::wstring, std::pair<int, int>> poseSheets;
     std::unordered_map<std::wstring, double> poseBubbleTrim;
+    std::unordered_map<std::wstring, PoseLayout> poseLayout;
+    double layoutRefHeight = 84.0;
 };
 
 struct AgentStateData {
@@ -1653,6 +1663,37 @@ PackMeta ParsePackManifest(const std::wstring& id, const std::wstring& dirPath) 
             double val = ExtractJsonDouble(pbt.substr(q1), k.c_str(), -1.0);
             if (val >= 0.0) m.poseBubbleTrim[Utf8ToWide(k)] = std::clamp(val, 0.0, 0.45);
             pos = q2 + 1;
+        }
+    }
+
+    // Optional poseLayout: { "idle_peek": { "scale": 0.86, "dx": -5, "dy": 0, "bubbleDx": -8 }, ... }
+    // Provides exact per-pose optical calibration (scaled proportionally from layoutRefHeight, default 84px).
+    m.layoutRefHeight = std::clamp(ExtractJsonDouble(txt, "layoutRefHeight", 84.0), 32.0, 256.0);
+    std::string pl = ExtractJsonBlock(txt, "poseLayout", '{', '}');
+    if (!pl.empty()) {
+        size_t pos = 1;
+        while (pos < pl.size()) {
+            size_t q1 = pl.find('"', pos);
+            if (q1 == std::string::npos) break;
+            size_t q2 = pl.find('"', q1 + 1);
+            if (q2 == std::string::npos) break;
+            std::string k = pl.substr(q1 + 1, q2 - q1 - 1);
+            std::string sub = ExtractJsonBlock(pl.substr(q1), k.c_str(), '{', '}');
+            if (!sub.empty()) {
+                PoseLayout lay;
+                lay.scale = std::clamp(ExtractJsonDouble(sub, "scale", 1.0), 0.50, 1.50);
+                lay.dx = std::clamp(ExtractJsonDouble(sub, "dx", 0.0), -60.0, 60.0);
+                lay.dy = std::clamp(ExtractJsonDouble(sub, "dy", 0.0), -40.0, 40.0);
+                if (sub.find("\"bubbleDx\"") != std::string::npos) {
+                    lay.bubbleDx = std::clamp(ExtractJsonDouble(sub, "bubbleDx", 0.0), -80.0, 60.0);
+                    lay.hasBubbleDx = true;
+                }
+                m.poseLayout[Utf8ToWide(k)] = lay;
+                size_t closePos = pl.find(sub, q2);
+                pos = (closePos != std::string::npos) ? (closePos + sub.size()) : (q2 + 1);
+            } else {
+                pos = q2 + 1;
+            }
         }
     }
 
@@ -3144,23 +3185,38 @@ void RenderOverlayPose(const std::wstring& poseKey, double bounceLogicalY) {
 
     double aspect = static_cast<double>(srcBmp->GetWidth()) / std::max(1.0, static_cast<double>(srcBmp->GetHeight()));
 
-    double logicalH = static_cast<double>(cfg.petHeight);
-    if (poseKey == L"idle_peek") logicalH = std::max(44.0, std::round(logicalH * g_activePack.peekScale));
+    const PoseLayout* pLay = nullptr;
+    auto layIt = g_activePack.poseLayout.find(poseKey);
+    if (layIt != g_activePack.poseLayout.end()) {
+        pLay = &layIt->second;
+    }
+
+    double basePetH = static_cast<double>(cfg.petHeight);
+    double hRatio = basePetH / std::max(32.0, g_activePack.layoutRefHeight);
+    double poseScale = pLay ? pLay->scale : (poseKey == L"idle_peek" ? g_activePack.peekScale : 1.0);
+    double logicalH = std::max(36.0, std::round(basePetH * poseScale));
     double logicalW = std::round(logicalH * aspect);
+    double dxLogical = pLay ? (pLay->dx * hRatio) : 0.0;
+    double dyLogical = pLay ? (pLay->dy * hRatio) : 0.0;
 
     // Sync XAML hitbox width smoothly so speech bubble always sits snug right next to Gemini-chan
-    // (respecting optional right-side safe overhang trim for tails / floating Zzz / hearts!)
+    // (respecting exact per-pose poseLayout.bubbleDx or poseBubbleTrim!)
     if (g_petBox) {
-        double trimFrac = 0.0;
-        auto trimIt = g_activePack.poseBubbleTrim.find(poseKey);
-        if (trimIt != g_activePack.poseBubbleTrim.end()) {
-            trimFrac = std::clamp(trimIt->second, 0.0, 0.45);
-        } else if (poseKey == L"idle_lie") {
-            trimFrac = 0.21;
-        } else if (poseKey == L"sleeping") {
-            trimFrac = 0.08;
+        double boxW = 0.0;
+        if (pLay && pLay->hasBubbleDx) {
+            boxW = std::max(56.0, std::round(logicalW + pLay->bubbleDx * hRatio) + 2.0);
+        } else {
+            double trimFrac = 0.0;
+            auto trimIt = g_activePack.poseBubbleTrim.find(poseKey);
+            if (trimIt != g_activePack.poseBubbleTrim.end()) {
+                trimFrac = std::clamp(trimIt->second, 0.0, 0.45);
+            } else if (poseKey == L"idle_lie") {
+                trimFrac = 0.21;
+            } else if (poseKey == L"sleeping") {
+                trimFrac = 0.08;
+            }
+            boxW = std::max(56.0, std::round(logicalW * (1.0 - trimFrac)) + 2.0);
         }
-        double boxW = std::max(56.0, std::round(logicalW * (1.0 - trimFrac)) + 2.0);
         double curW = g_petBox.Width();
         if (std::isnan(curW)) {
             g_currentPetBoxWidth = boxW;
@@ -3183,8 +3239,8 @@ void RenderOverlayPose(const std::wstring& poseKey, double bounceLogicalY) {
 
     int physW = std::max(1, static_cast<int>(std::round(logicalW * scale)));
     int physH = std::max(1, static_cast<int>(std::round(logicalH * scale)));
-    int physX = tbRect.left + static_cast<int>(std::round(cfg.leftOffset * scale));
-    int physY = tbRect.bottom - physH + static_cast<int>(std::round(bounceLogicalY * scale));
+    int physX = tbRect.left + static_cast<int>(std::round((cfg.leftOffset + dxLogical) * scale));
+    int physY = tbRect.bottom - physH + static_cast<int>(std::round((bounceLogicalY + dyLogical) * scale));
 
     EnsureOverlayWindow();
     if (!g_overlayWnd) return;

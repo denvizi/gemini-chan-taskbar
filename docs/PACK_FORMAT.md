@@ -68,6 +68,7 @@ All files are loaded via in-memory `SHCreateMemStream` into standalone ARGB bitm
 - `poseFps`: Optional per-pose FPS override map, e.g. `{ "sleeping": 10, "coding": 12 }`.
 - `poseSheets`: Optional explicit sprite-sheet frame counts, e.g. `{ "coding": { "frames": 24, "fps": 12 } }`.
 - `poseBubbleTrim`: Optional per-pose right-side overhang trim (`0.0`..`0.45`), e.g. `{ "idle_lie": 0.23, "sleeping": 0.11 }`, allowing non-obstructive tails or floating `Zzz` to overlap cleanly into the speech bubble margin without leaving an empty gap.
+- `poseLayout` + `layoutRefHeight`: Optional per-pose optical calibration `{ "scale": 1.05, "dx": -2, "dy": -2, "bubbleDx": -4 }` calibrated at `layoutRefHeight` (default `84px`) and scaled proportionally for any `petHeight`.
 
 ## Hosting Your Own Pack Repository
 
