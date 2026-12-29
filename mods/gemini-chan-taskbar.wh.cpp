@@ -2,7 +2,7 @@
 // @id              gemini-chan-taskbar
 // @name            Gemini-chan Taskbar Pet
 // @description     Animated anime neko companion on the Windows 11 taskbar with Tamagotchi interactions, downloadable character packs, and optional Antigravity AI status & quota.
-// @version         1.6.11
+// @version         1.6.12
 // @author          denvizi
 // @github          https://github.com/denvizi
 // @homepage        https://github.com/denvizi/gemini-chan-taskbar
@@ -346,8 +346,7 @@ std::mutex g_settingsMutex;
 ModSettings g_settings;
 
 std::atomic<bool> g_unloading{false};
-std::atomic<bool> g_taskbarViewHookAttempted{false};
-std::atomic<bool> g_taskbarViewDllLoaded{false};
+std::atomic<bool> g_attachThreadRunning{false};
 
 std::wstring g_storageDir;
 std::wstring g_storagePacksDir;
@@ -1103,8 +1102,8 @@ RefCountBase_Decref_t RefCountBase_Decref_Original = nullptr;
 void* CTaskBand_ITaskListWndSite_vftable = nullptr;
 void* CSecondaryTaskBand_ITaskListWndSite_vftable = nullptr;
 
-using TaskbarFrame_Constructor_t = void*(WINAPI*)(void* pThis);
-TaskbarFrame_Constructor_t TaskbarFrame_Constructor_Original = nullptr;
+// Forward declaration for background startup/rebuild attach helper
+void StartStartupAttachThread();
 
 using RunFromWindowThreadProc = void (*)(void*);
 
@@ -4591,6 +4590,9 @@ bool InjectWidgetOnUiThread(FrameworkElement taskbarFrame, bool keepOverlay = fa
 
     g_rootUnloadedToken = root.Unloaded([](auto const&, auto const&) {
         RemoveWidgetOnUiThread();
+        if (!g_unloading) {
+            StartStartupAttachThread();
+        }
     });
     g_rootSizeToken = root.SizeChanged([](auto const&, auto const&) {
         if (g_petImage) g_petImage.Height(ResolvePetHeight(g_currentPoseKey));
@@ -4765,23 +4767,29 @@ bool ApplyOnTaskbarThread(bool reattach) {
     return ctx.ok;
 }
 
-void* WINAPI TaskbarFrame_Constructor_Hook(void* pThis) {
-    void* res = TaskbarFrame_Constructor_Original(pThis);
-    if (g_unloading) return res;
-    try {
-        FrameworkElement frame{nullptr};
-        winrt::copy_from_abi(frame, pThis);
-        if (frame) {
-            auto revoker = std::make_shared<FrameworkElement::Loaded_revoker>();
-            *revoker = frame.Loaded(winrt::auto_revoke, [revoker](IInspectable const&, RoutedEventArgs const&) {
-                revoker->revoke();
-                if (!g_unloading) {
-                    ApplyOnTaskbarThread(false);
-                }
-            });
+void StartStartupAttachThread() {
+    if (g_unloading) return;
+    if (g_attachThreadRunning.exchange(true)) return;
+    std::thread([]() {
+        for (int attempt = 0; attempt < 90 && !g_unloading; attempt++) {
+            for (int s = 0; s < 4 && !g_unloading; s++) {
+                Sleep(100);
+            }
+            if (g_unloading) break;
+
+            ModSettings cfg = GetSettingsCopy();
+            auto tbs = GetAllTaskbarWindows();
+            if (tbs.empty()) continue;
+            // On multi-monitor boot, give Shell_SecondaryTrayWnd up to ~5s to appear before falling back
+            if (cfg.monitor > 1 && static_cast<int>(tbs.size()) < cfg.monitor && attempt < 12) {
+                continue;
+            }
+            if (ApplyOnTaskbarThread(false)) {
+                break;
+            }
         }
-    } catch (...) {}
-    return res;
+        g_attachThreadRunning = false;
+    }).detach();
 }
 
 bool HookTaskbarDllSymbols() {
@@ -4798,46 +4806,11 @@ bool HookTaskbarDllSymbols() {
     return WindhawkUtils::HookSymbols(mod, hooks, std::size(hooks));
 }
 
-bool HookTaskbarViewSymbols(HMODULE mod) {
-    WindhawkUtils::SYMBOL_HOOK hooks[] = {{
-        {LR"(public: __cdecl winrt::Taskbar::implementation::TaskbarFrame::TaskbarFrame(void))"},
-        &TaskbarFrame_Constructor_Original,
-        TaskbarFrame_Constructor_Hook,
-    }};
-    return WindhawkUtils::HookSymbols(mod, hooks, std::size(hooks));
-}
-
-HMODULE GetTaskbarViewModule() {
-    HMODULE m = GetModuleHandleW(L"Taskbar.View.dll");
-    if (!m) m = GetModuleHandleW(L"ExplorerExtensions.dll");
-    return m;
-}
-
-using LoadLibraryExW_t = decltype(&LoadLibraryExW);
-LoadLibraryExW_t LoadLibraryExW_Original = nullptr;
-
-HMODULE WINAPI LoadLibraryExW_Hook(LPCWSTR fileName, HANDLE file, DWORD flags) {
-    HMODULE mod = LoadLibraryExW_Original(fileName, file, flags);
-    DWORD err = GetLastError();
-    if (mod && !g_taskbarViewHookAttempted && GetTaskbarViewModule() == mod) {
-        if (!g_taskbarViewHookAttempted.exchange(true)) {
-            if (HookTaskbarViewSymbols(mod)) {
-                g_taskbarViewDllLoaded = true;
-                Wh_ApplyHookOperations();
-            }
-        }
-    }
-    SetLastError(err);
-    return mod;
-}
-
 }  // namespace
 
 BOOL Wh_ModInit() {
     Wh_Log(L"Gemini-chan Taskbar Pet init");
     g_unloading = false;
-    g_taskbarViewHookAttempted = false;
-    g_taskbarViewDllLoaded = false;
     InitPaths();
     LoadSettings();
     g_prevDownloadNowSetting = GetSettingsCopy().packsDownloadNow;
@@ -4848,25 +4821,13 @@ BOOL Wh_ModInit() {
         Wh_Log(L"taskbar.dll symbol hook failed");
         return FALSE;
     }
-
-    if (HMODULE viewMod = GetTaskbarViewModule()) {
-        g_taskbarViewHookAttempted = true;
-        if (HookTaskbarViewSymbols(viewMod)) {
-            g_taskbarViewDllLoaded = true;
-        }
-    } else {
-        HMODULE kb = GetModuleHandleW(L"kernelbase.dll");
-        if (!kb) kb = GetModuleHandleW(L"kernel32.dll");
-        auto fn = kb ? reinterpret_cast<LoadLibraryExW_t>(GetProcAddress(kb, "LoadLibraryExW")) : nullptr;
-        if (fn) {
-            WindhawkUtils::SetFunctionHook(fn, LoadLibraryExW_Hook, &LoadLibraryExW_Original);
-        }
-    }
     return TRUE;
 }
 
 void Wh_ModAfterInit() {
-    ApplyOnTaskbarThread(false);
+    if (!ApplyOnTaskbarThread(false)) {
+        StartStartupAttachThread();
+    }
 }
 
 void Wh_ModSettingsChanged() {
@@ -4876,13 +4837,15 @@ void Wh_ModSettingsChanged() {
         StartPackDownloadAsync(cfg.packsRepoBaseUrl, cfg.packsDownloadPack);
     }
     g_prevDownloadNowSetting = cfg.packsDownloadNow;
-    ApplyOnTaskbarThread(true);
+    if (!ApplyOnTaskbarThread(true)) {
+        StartStartupAttachThread();
+    }
 }
 
 void Wh_ModBeforeUninit() {
     g_unloading = true;
-    // Wait cleanly for any in-flight WinHTTP pack download thread to exit before DLL unload
-    for (int i = 0; i < 100 && g_dlRunning.load(); i++) {
+    // Wait cleanly for any in-flight WinHTTP pack download or startup attach thread to exit before DLL unload
+    for (int i = 0; i < 100 && (g_dlRunning.load() || g_attachThreadRunning.load()); i++) {
         Sleep(20);
     }
     if (g_taskbarWindow) {
