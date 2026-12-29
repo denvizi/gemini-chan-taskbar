@@ -2,7 +2,7 @@
 // @id              gemini-chan-taskbar
 // @name            Gemini-chan Taskbar Pet
 // @description     Animated anime neko companion on the Windows 11 taskbar with Tamagotchi interactions, downloadable character packs, and optional Antigravity AI status & quota.
-// @version         1.6.9
+// @version         1.6.10
 // @author          denvizi
 // @github          https://github.com/denvizi
 // @homepage        https://github.com/denvizi/gemini-chan-taskbar
@@ -491,6 +491,8 @@ int g_dragOrigMonitor = 1;
 int g_dragCurLeftOffset = 8;
 int g_dragCurMonitor = 1;
 HWND g_dragCurTaskbar = nullptr;
+HWND g_dragOrigTaskbar = nullptr;
+HWND g_pendingDragReattachTb = nullptr;
 bool g_pendingMonitorReattach = false;
 int g_lastWhLeftSetting = -1;
 int g_lastWhMonSetting = -1;
@@ -2223,7 +2225,8 @@ bool IsNativeTaskbarObstacle(FrameworkElement const& el) {
            type == L"Taskbar.ExperienceToggleButton" ||
            type == L"Taskbar.OverflowToggleButton" ||
            type == L"Taskbar.AugmentedEntryPointButton" ||
-           type == L"SystemTray.CopilotIcon";
+           type == L"SystemTray.CopilotIcon" ||
+           type == L"SystemTray.SecondaryClock";
 }
 
 void CollectTaskbarObstaclesNode(FrameworkElement const& el,
@@ -2259,24 +2262,43 @@ void CollectTaskbarObstaclesNode(FrameworkElement const& el,
     }
 }
 
-void CollectTaskbarObstacleIntervals(std::vector<std::pair<double, double>>& out, double* outRootW = nullptr) {
+Grid FindRootGridForTaskbar(HWND tb) {
+    if (!tb || !IsWindow(tb)) return nullptr;
+    try {
+        XamlRoot xr = GetTaskbarXamlRoot(tb);
+        if (!xr) return nullptr;
+        auto frame = FindTaskbarFrameIn(xr.Content().try_as<FrameworkElement>());
+        if (!frame) return nullptr;
+        return FindDirectChildByName(frame, L"RootGrid").try_as<Grid>();
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+void CollectTaskbarObstacleIntervalsOn(Grid const& rootGrid,
+                                       std::vector<std::pair<double, double>>& out,
+                                       double* outRootW = nullptr) {
     out.clear();
-    if (!g_rootGrid) return;
-    double rootW = g_rootGrid.ActualWidth();
-    double rootH = g_rootGrid.ActualHeight();
+    if (!rootGrid) return;
+    double rootW = rootGrid.ActualWidth();
+    double rootH = rootGrid.ActualHeight();
     if (!std::isfinite(rootH) || rootH <= 0.0) rootH = g_taskbarHeight;
     if (outRootW) *outRootW = (std::isfinite(rootW) && rootW > 0.0) ? rootW : 1920.0;
 
-    FrameworkElement searchRoot = g_rootGrid;
+    FrameworkElement searchRoot = rootGrid;
     try {
-        if (auto xaml = g_rootGrid.XamlRoot()) {
+        if (auto xaml = rootGrid.XamlRoot()) {
             if (auto content = xaml.Content().try_as<FrameworkElement>()) {
                 searchRoot = content;
             }
         }
     } catch (...) {}
 
-    CollectTaskbarObstaclesNode(searchRoot, g_rootGrid, rootH, out, 14);
+    CollectTaskbarObstaclesNode(searchRoot, rootGrid, rootH, out, 14);
+}
+
+void CollectTaskbarObstacleIntervals(std::vector<std::pair<double, double>>& out, double* outRootW = nullptr) {
+    CollectTaskbarObstacleIntervalsOn(g_rootGrid, out, outRootW);
 }
 
 bool CheckTaskbarOverlap(double myLeft, double myRight) {
@@ -2295,13 +2317,13 @@ double GetCurrentWidgetLogicalWidth() {
     return std::max(56.0, g_targetPetBoxWidth) + 10.0 + std::max(108.0, g_targetBubbleWidth);
 }
 
-// Clamps/snaps a desired leftOffset to the nearest non-overlapping free gap on the taskbar
-// so middle-click dragging can never drop the widget into an auto-hide zone.
-int FindNearestFreeLeftOffset(int desiredLeft, int fallbackLeft) {
-    if (!g_rootGrid) return desiredLeft;
+// Clamps/snaps a desired leftOffset to the nearest non-overlapping free gap on the given taskbar
+// so middle-click dragging can never drop the widget into an auto-hide zone (works on any monitor).
+int FindNearestFreeLeftOffsetOn(Grid const& rootGrid, int desiredLeft, int fallbackLeft) {
+    if (!rootGrid) return desiredLeft;
     std::vector<std::pair<double, double>> obs;
     double rootW = 1920.0;
-    CollectTaskbarObstacleIntervals(obs, &rootW);
+    CollectTaskbarObstacleIntervalsOn(rootGrid, obs, &rootW);
 
     double widgetW = GetCurrentWidgetLogicalWidth();
     double maxLeft = std::max(0.0, rootW - widgetW);
@@ -2357,6 +2379,7 @@ void StartCollapseAnimation(bool manual);
 void StartExpandAnimation(bool triggerLaunch);
 void ApplyTamagotchiAction(bool isFeed);
 bool ApplyOnTaskbarThread(bool reattach);
+bool ReattachXamlHostKeepOverlay(HWND targetTb);
 
 void RaiseOverlayTopmost(bool /*force*/ = false) {
     if (!g_overlayWnd || !IsWindow(g_overlayWnd) || !IsWindowVisible(g_overlayWnd)) return;
@@ -2392,6 +2415,8 @@ void BeginOverlayDrag() {
     g_dragCurLeftOffset = cfg.leftOffset;
     g_dragCurMonitor = cfg.monitor;
     g_dragCurTaskbar = g_taskbarWindow;
+    g_dragOrigTaskbar = g_taskbarWindow;
+    g_pendingDragReattachTb = nullptr;
     g_dragGrabOffsetPhysX = pt.x - ovRect.left;
     g_overlayHovered = false;
     g_petBoxHovered = false;
@@ -2400,6 +2425,7 @@ void BeginOverlayDrag() {
 
     SetCapture(g_overlayWnd);
     SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
+    if (g_animTimer && !g_animTimer.IsEnabled()) g_animTimer.Start();
 
     // Tactile lift (-6px) so it visibly feels picked up
     UINT dpi = g_taskbarWindow ? GetDpiForWindow(g_taskbarWindow) : 96;
@@ -2445,12 +2471,16 @@ void UpdateOverlayDrag() {
     int newLeftLogical = std::max(0, static_cast<int>(std::round((clampedPhysX - tbRect.left) / scale)));
 
     // Prevent dragging into crowded taskbar button areas where the widget would auto-hide:
-    // snap smoothly to the nearest available free position on the current taskbar!
-    if (targetTb == g_taskbarWindow && GetSettingsCopy().hideOnTaskbarOverlap) {
-        int safeLeft = FindNearestFreeLeftOffset(newLeftLogical, g_dragCurLeftOffset);
-        if (safeLeft != newLeftLogical) {
-            newLeftLogical = safeLeft;
-            clampedPhysX = tbRect.left + static_cast<int>(std::round(newLeftLogical * scale));
+    // snap smoothly to the nearest available free position on ANY monitor's taskbar!
+    if (GetSettingsCopy().hideOnTaskbarOverlap) {
+        Grid targetRoot = (targetTb == g_taskbarWindow) ? g_rootGrid : FindRootGridForTaskbar(targetTb);
+        if (targetRoot) {
+            int fallback = (targetTb == g_taskbarWindow) ? g_dragCurLeftOffset : newLeftLogical;
+            int safeLeft = FindNearestFreeLeftOffsetOn(targetRoot, newLeftLogical, fallback);
+            if (safeLeft != newLeftLogical) {
+                newLeftLogical = safeLeft;
+                clampedPhysX = tbRect.left + static_cast<int>(std::round(newLeftLogical * scale));
+            }
         }
     }
 
@@ -2472,33 +2502,41 @@ void UpdateOverlayDrag() {
     g_lastOverlayX = clampedPhysX;
     g_lastOverlayY = physY;
 
-    // If still on same monitor, slide XAML speech bubble live in lockstep!
-    // If dragged onto another monitor, hide old monitor's bubble until drop.
-    if (g_host) {
-        if (targetTb == g_taskbarWindow) {
+    // Slide XAML speech bubble live in lockstep; when crossing to another monitor,
+    // seamlessly transfer the XAML host onto the target taskbar while preserving drag capture!
+    if (targetTb == g_taskbarWindow) {
+        g_pendingDragReattachTb = nullptr;
+        if (g_host) {
             g_host.Margin(Thickness{static_cast<double>(newLeftLogical), 0, 0, 0});
             if (g_bubbleWrap && g_appMode == AppMode::Expanded) {
                 g_bubbleWrap.Visibility(Visibility::Visible);
             }
-        } else {
-            if (g_bubbleWrap) g_bubbleWrap.Visibility(Visibility::Collapsed);
         }
+    } else {
+        g_pendingDragReattachTb = targetTb;
+        if (g_animTimer && !g_animTimer.IsEnabled()) g_animTimer.Start();
+        if (g_bubbleWrap) g_bubbleWrap.Visibility(Visibility::Collapsed);
     }
 }
 
 void EndOverlayDrag(bool commit) {
     if (!g_isDragging) return;
     g_isDragging = false;
+    g_pendingDragReattachTb = nullptr;
     if (GetCapture() == g_overlayWnd) {
         ReleaseCapture();
     }
 
     int finalLeft = commit ? g_dragCurLeftOffset : g_dragOrigLeftOffset;
     int finalMon = commit ? g_dragCurMonitor : g_dragOrigMonitor;
-    HWND finalTb = commit ? g_dragCurTaskbar : g_taskbarWindow;
+    HWND finalTb = commit ? g_dragCurTaskbar : (g_dragOrigTaskbar ? g_dragOrigTaskbar : g_taskbarWindow);
 
-    if (commit && finalTb == g_taskbarWindow && GetSettingsCopy().hideOnTaskbarOverlap) {
-        finalLeft = FindNearestFreeLeftOffset(finalLeft, g_dragOrigLeftOffset);
+    if (commit && finalTb && GetSettingsCopy().hideOnTaskbarOverlap) {
+        Grid targetRoot = (finalTb == g_taskbarWindow) ? g_rootGrid : FindRootGridForTaskbar(finalTb);
+        if (targetRoot) {
+            int fallback = (finalTb == g_taskbarWindow) ? g_dragOrigLeftOffset : finalLeft;
+            finalLeft = FindNearestFreeLeftOffsetOn(targetRoot, finalLeft, fallback);
+        }
     }
 
     {
@@ -2519,7 +2557,8 @@ void EndOverlayDrag(bool commit) {
         if (g_bubbleWrap && g_appMode == AppMode::Expanded) {
             g_bubbleWrap.Visibility(Visibility::Visible);
         }
-        g_lastOverlayX = -99999; // force snap cleanly back down from -6px lift
+        g_lastOverlayX = -99999; // force snap cleanly back down from -6px lift & match target monitor DPI
+        g_lastOverlayPose.clear();
         UpdateVisuals();
     }
 }
@@ -3951,7 +3990,7 @@ void ApplyLayoutSettings() {
     RenderOverlayPose(g_currentPoseKey.empty() ? L"idle_sit" : g_currentPoseKey, 0.0);
 }
 
-void RemoveWidgetOnUiThread() {
+void RemoveWidgetOnUiThread(bool keepOverlay = false) {
     try {
         if (g_timer) {
             g_timer.Stop();
@@ -4013,10 +4052,13 @@ void RemoveWidgetOnUiThread() {
         }
     } catch (...) {}
 
-    DestroyOverlayWindow();
-    g_poseBitmaps.clear();
-    g_poseAnims.clear();
-    g_currentPoseKey.clear();
+    if (!keepOverlay) {
+        DestroyOverlayWindow();
+        g_poseBitmaps.clear();
+        g_poseAnims.clear();
+        g_currentPoseKey.clear();
+    }
+    g_hiddenByTaskbarOverlap = false;
     g_rootGrid = nullptr;
     g_host = nullptr;
     g_petBox = nullptr;
@@ -4038,7 +4080,7 @@ void RemoveWidgetOnUiThread() {
     g_tamaStats = nullptr;
 }
 
-bool InjectWidgetOnUiThread(FrameworkElement taskbarFrame) {
+bool InjectWidgetOnUiThread(FrameworkElement taskbarFrame, bool keepOverlay = false) {
     if (!taskbarFrame || g_unloading) return false;
 
     auto root = FindDirectChildByName(taskbarFrame, L"RootGrid").try_as<Grid>();
@@ -4060,10 +4102,27 @@ bool InjectWidgetOnUiThread(FrameworkElement taskbarFrame) {
         }
     }
 
-    if (g_host) RemoveWidgetOnUiThread();
+    std::wstring savedL1;
+    std::wstring savedL2;
+    double savedCurBubbleW = g_currentBubbleWidth;
+    double savedTargetBubbleW = g_targetBubbleWidth;
+    double savedCurPetW = g_currentPetBoxWidth;
+    double savedTargetPetW = g_targetPetBoxWidth;
+    if (keepOverlay) {
+        try {
+            if (g_line1) savedL1 = g_line1.Text().c_str();
+            if (g_line2) savedL2 = g_line2.Text().c_str();
+        } catch (...) {}
+    }
+
+    if (g_host) RemoveWidgetOnUiThread(keepOverlay);
 
     ModSettings cfg = GetSettingsCopy();
-    PreloadPoseBitmaps();
+    if (!keepOverlay) {
+        PreloadPoseBitmaps();
+    }
+
+    int initLeftOffset = (keepOverlay && g_isDragging) ? g_dragCurLeftOffset : cfg.leftOffset;
 
     // Host container docked to left of taskbar (solid hit-test floor prevents clicks leaking to taskbar)
     Grid host;
@@ -4071,7 +4130,7 @@ bool InjectWidgetOnUiThread(FrameworkElement taskbarFrame) {
     host.Background(SolidColorBrush(Color{0x01, 0x00, 0x00, 0x00}));
     host.HorizontalAlignment(HorizontalAlignment::Left);
     host.VerticalAlignment(VerticalAlignment::Stretch);
-    host.Margin(Thickness{static_cast<double>(cfg.leftOffset), 0, 0, 0});
+    host.Margin(Thickness{static_cast<double>(initLeftOffset), 0, 0, 0});
     Canvas::SetZIndex(host, 10000);
     Grid::SetColumn(host, 0);
     Grid::SetColumnSpan(
@@ -4112,8 +4171,14 @@ bool InjectWidgetOnUiThread(FrameworkElement taskbarFrame) {
     bubblePath.StrokeEndLineCap(PenLineCap::Round);
 
     Border bubble;
-    g_currentBubbleWidth = 170.0;
-    g_targetBubbleWidth = 170.0;
+    g_currentBubbleWidth = keepOverlay ? savedCurBubbleW : 170.0;
+    g_targetBubbleWidth = keepOverlay ? savedTargetBubbleW : 170.0;
+    if (keepOverlay) {
+        g_currentPetBoxWidth = savedCurPetW;
+        g_targetPetBoxWidth = savedTargetPetW;
+        petBox.Width(g_currentPetBoxWidth);
+        if (cfg.overflowTaskbar) petImg.Visibility(Visibility::Collapsed);
+    }
     bubble.Width(g_currentBubbleWidth);
     bubble.Margin(Thickness{kTailWidth, 0, 0, 0});
     bubble.Padding(Thickness{11, 0, 11, 0});
@@ -4231,6 +4296,11 @@ bool InjectWidgetOnUiThread(FrameworkElement taskbarFrame) {
     g_tamaStats = tamaStats;
 
     ApplyBubbleTheme(cfg.darkBubble);
+    if (keepOverlay) {
+        line1.Text(savedL1);
+        line2.Text(savedL2);
+        bubbleWrap.Visibility(g_appMode == AppMode::Expanded ? Visibility::Visible : Visibility::Collapsed);
+    }
     ApplyBubbleWidthVisual(g_currentBubbleWidth);
 
     // Wire pointer events
@@ -4373,6 +4443,11 @@ bool InjectWidgetOnUiThread(FrameworkElement taskbarFrame) {
             return;
         }
         if (g_isDragging) {
+            if (g_pendingDragReattachTb && g_pendingDragReattachTb != g_taskbarWindow) {
+                HWND nextTb = g_pendingDragReattachTb;
+                g_pendingDragReattachTb = nullptr;
+                ReattachXamlHostKeepOverlay(nextTb);
+            }
             return;
         }
 
@@ -4454,14 +4529,33 @@ bool InjectWidgetOnUiThread(FrameworkElement taskbarFrame) {
     });
     g_timer.Start();
 
-    // Force initial read & quota refresh
-    g_stateMtime = {};
-    g_quotaMtime = {};
-    g_tamaMtime = {};
-    TriggerQuotaRefresh(true);
-    UpdateVisuals();
+    // Force initial read & quota refresh (skip overlay reset when transferring live mid-drag)
+    if (keepOverlay && g_isDragging) {
+        if (g_animTimer && !g_animTimer.IsEnabled()) g_animTimer.Start();
+    } else {
+        g_stateMtime = {};
+        g_quotaMtime = {};
+        g_tamaMtime = {};
+        TriggerQuotaRefresh(true);
+        UpdateVisuals();
+    }
     Wh_Log(L"Gemini-chan Taskbar Pet injected!");
     return true;
+}
+
+bool ReattachXamlHostKeepOverlay(HWND targetTb) {
+    if (!targetTb || !IsWindow(targetTb) || g_unloading) return false;
+    try {
+        XamlRoot xr = GetTaskbarXamlRoot(targetTb);
+        if (!xr) return false;
+        auto frame = FindTaskbarFrameIn(xr.Content().try_as<FrameworkElement>());
+        if (!frame) return false;
+        g_taskbarWindow = targetTb;
+        return InjectWidgetOnUiThread(frame, /*keepOverlay=*/true);
+    } catch (...) {
+        Wh_Log(L"ReattachXamlHostKeepOverlay exception: %08X", static_cast<unsigned>(winrt::to_hresult()));
+        return false;
+    }
 }
 
 bool ApplyOnTaskbarThread(bool reattach) {
