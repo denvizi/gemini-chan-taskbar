@@ -2,7 +2,7 @@
 // @id              gemini-chan-taskbar
 // @name            Gemini-chan Taskbar Pet
 // @description     Animated anime neko companion on the Windows 11 taskbar with Tamagotchi interactions, downloadable character packs, and optional Antigravity AI status & quota.
-// @version         1.6.13
+// @version         1.7.0
 // @author          denvizi
 // @github          https://github.com/denvizi
 // @homepage        https://github.com/denvizi/gemini-chan-taskbar
@@ -213,6 +213,13 @@ A native XAML + layered GDI+ animated companion sitting on the empty left side o
 #include <winrt/Windows.UI.Xaml.Media.Imaging.h>
 #include <winrt/Windows.UI.Xaml.Shapes.h>
 #include <winrt/Windows.UI.Xaml.h>
+#include <winrt/Windows.Storage.Streams.h>
+
+struct IBufferByteAccess : ::IUnknown {
+    virtual HRESULT __stdcall Buffer(uint8_t** value) = 0;
+};
+constexpr GUID kIidBufferByteAccess = {
+    0x905a0fef, 0xbc53, 0x11df, {0x8c, 0x49, 0x00, 0x1e, 0x4f, 0xc6, 0x86, 0xda}};
 
 using namespace winrt;
 using namespace winrt::Windows::Foundation;
@@ -360,6 +367,7 @@ constexpr UINT WM_APP_DRAG_REATTACH = WM_APP + 102;
 
 std::wstring g_storageDir;
 std::wstring g_storagePacksDir;
+std::wstring g_shortcutsDir;
 std::wstring g_dataDir;
 std::wstring g_assetsDir;
 std::wstring g_packsDir;
@@ -392,6 +400,7 @@ std::atomic<HWND> g_taskbarWindow{nullptr};
 [[clang::no_destroy]] TextBlock g_line1{nullptr};
 [[clang::no_destroy]] TextBlock g_line2{nullptr};
 [[clang::no_destroy]] StackPanel g_actionsBox{nullptr};
+[[clang::no_destroy]] StackPanel g_shortcutsBox{nullptr};
 [[clang::no_destroy]] Border g_btnPet{nullptr};
 [[clang::no_destroy]] Border g_btnFeed{nullptr};
 [[clang::no_destroy]] TextBlock g_btnPetText{nullptr};
@@ -457,6 +466,9 @@ bool g_petBoxHovered = false;
 bool g_bubbleHovered = false;
 bool g_actionsMode = false;
 uint64_t g_actionsLeaveTick = 0;
+bool g_shortcutsMode = false;
+uint64_t g_shortcutsLeaveTick = 0;
+std::wstring g_shortcutsSignature;
 uint64_t g_wakeUntilTick = 0;
 bool g_hiddenByTaskbarOverlap = false;
 
@@ -608,6 +620,10 @@ void InitPaths() {
         g_storageDir = g_dataDir;
     }
     g_storagePacksDir = g_storageDir.empty() ? L"" : (g_storageDir + L"\\packs");
+    g_shortcutsDir = g_storageDir.empty() ? L"" : (g_storageDir + L"\\shortcuts");
+    if (!g_shortcutsDir.empty()) {
+        EnsureDirectoryRecursive(g_shortcutsDir);
+    }
 
     wchar_t userProf[MAX_PATH]{};
     std::wstring profStr;
@@ -3513,6 +3529,8 @@ void StartCollapseAnimation(bool manual) {
     g_petBoxHovered = false;
     g_bubbleHovered = false;
     g_actionsMode = false;
+    g_shortcutsMode = false;
+    g_shortcutsLeaveTick = 0;
     g_starHoverAnim = 0.0;
     g_starBreathPhase = 0.0;
     g_overlayMouseTracked = false;
@@ -3533,6 +3551,8 @@ void StartExpandAnimation(bool triggerLaunch) {
     g_petBoxHovered = false;
     g_bubbleHovered = false;
     g_actionsMode = false;
+    g_shortcutsMode = false;
+    g_shortcutsLeaveTick = 0;
     g_starHoverAnim = 0.0;
     g_overlayMouseTracked = false;
     SetOverlayClickThrough(true);
@@ -3846,16 +3866,221 @@ double ResolvePetHeight(const std::wstring& poseKey) {
     return baseH;
 }
 
+WriteableBitmap ExtractShellIconBitmap(const std::wstring& filePath) {
+    SHFILEINFOW sfi{};
+    if (!SHGetFileInfoW(filePath.c_str(), 0, &sfi, sizeof(sfi), SHGFI_ICON | SHGFI_LARGEICON) || !sfi.hIcon) {
+        return nullptr;
+    }
+    struct IconGuard { HICON h; ~IconGuard() { if (h) DestroyIcon(h); } } iconGuard{sfi.hIcon};
+
+    std::unique_ptr<Gdiplus::Bitmap> bmp(Gdiplus::Bitmap::FromHICON(sfi.hIcon));
+    if (!bmp || bmp->GetLastStatus() != Gdiplus::Ok) return nullptr;
+    int w = static_cast<int>(bmp->GetWidth());
+    int h = static_cast<int>(bmp->GetHeight());
+    if (w <= 0 || h <= 0 || w > 256 || h > 256) return nullptr;
+
+    Gdiplus::Rect rc(0, 0, w, h);
+    Gdiplus::BitmapData bd{};
+    if (bmp->LockBits(&rc, Gdiplus::ImageLockModeRead, PixelFormat32bppPARGB, &bd) != Gdiplus::Ok) {
+        return nullptr;
+    }
+    struct UnlockGuard {
+        Gdiplus::Bitmap* b;
+        Gdiplus::BitmapData* d;
+        ~UnlockGuard() { if (b && d) b->UnlockBits(d); }
+    } uGuard{bmp.get(), &bd};
+
+    WriteableBitmap wb(w, h);
+    auto buf = wb.PixelBuffer();
+    com_ptr<IBufferByteAccess> access;
+    if (FAILED(winrt::get_unknown(buf)->QueryInterface(kIidBufferByteAccess, access.put_void())) || !access) {
+        return nullptr;
+    }
+    uint8_t* dst = nullptr;
+    if (FAILED(access->Buffer(&dst)) || !dst) return nullptr;
+
+    const BYTE* src = static_cast<const BYTE*>(bd.Scan0);
+    for (int y = 0; y < h; y++) {
+        memcpy(dst + static_cast<size_t>(y) * w * 4, src + static_cast<size_t>(y) * bd.Stride, static_cast<size_t>(w) * 4);
+    }
+    wb.Invalidate();
+    return wb;
+}
+
+std::wstring ShortcutDisplayName(const std::wstring& fileName) {
+    size_t dot = fileName.find_last_of(L'.');
+    if (dot != std::wstring::npos && dot > 0) {
+        std::wstring ext = ToLowerW(fileName.substr(dot));
+        if (ext == L".lnk" || ext == L".url" || ext == L".exe") {
+            return fileName.substr(0, dot);
+        }
+    }
+    return fileName;
+}
+
+void RefreshShortcutsUi(bool force) {
+    if (!g_shortcutsBox || g_shortcutsDir.empty()) return;
+    EnsureDirectoryRecursive(g_shortcutsDir);
+
+    struct Entry {
+        std::wstring name;
+        std::wstring fullPath;
+        uint64_t stamp = 0;
+    };
+    std::vector<Entry> items;
+    WIN32_FIND_DATAW fd{};
+    HANDLE hf = FindFirstFileW((g_shortcutsDir + L"\\*").c_str(), &fd);
+    if (hf != INVALID_HANDLE_VALUE) {
+        do {
+            if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+            if (fd.dwFileAttributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) continue;
+            std::wstring fn = fd.cFileName;
+            std::wstring low = ToLowerW(fn);
+            if (low == L"desktop.ini" || low.ends_with(L".wh.tmp")) continue;
+            uint64_t stamp = (static_cast<uint64_t>(fd.ftLastWriteTime.dwHighDateTime) << 32) |
+                             static_cast<uint64_t>(fd.ftLastWriteTime.dwLowDateTime);
+            items.push_back(Entry{fn, g_shortcutsDir + L"\\" + fn, stamp});
+        } while (FindNextFileW(hf, &fd));
+        FindClose(hf);
+    }
+
+    std::sort(items.begin(), items.end(), [](const Entry& a, const Entry& b) {
+        return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0;
+    });
+    if (items.size() > 16) items.resize(16);
+
+    bool dark = GetSettingsCopy().darkBubble;
+    std::wstring sig = dark ? L"D|" : L"L|";
+    sig += UseRussianUi() ? L"R|" : L"E|";
+    for (const auto& it : items) {
+        sig += it.name + L":" + std::to_wstring(it.stamp) + L";";
+    }
+    if (!force && sig == g_shortcutsSignature) return;
+    g_shortcutsSignature = sig;
+
+    g_shortcutsBox.Children().Clear();
+
+    Color hoverBg = dark ? Color{0x44, 0x99, 0xA8, 0xFF} : Color{0x28, 0x39, 0x49, 0xAB};
+    Color addBg = dark ? Color{0x30, 0xFF, 0xFF, 0xFF} : Color{0x18, 0x1A, 0x1A, 0x2E};
+    Color fgText = dark ? Color{0xFF, 0xE2, 0xE6, 0xFA} : Color{0xFF, 0x2B, 0x30, 0x4A};
+
+    if (items.empty()) {
+        TextBlock hint;
+        hint.Text(Tr(L"Shortcuts", L"Ярлыки"));
+        hint.FontFamily(FontFamily(L"Segoe UI Variable Text"));
+        hint.FontSize(13.0);
+        hint.FontWeight(FontWeights::SemiBold());
+        hint.Foreground(SolidColorBrush(fgText));
+        hint.VerticalAlignment(VerticalAlignment::Center);
+        hint.Margin(Thickness{2, 0, 4, 0});
+        g_shortcutsBox.Children().Append(hint);
+    }
+
+    for (const auto& it : items) {
+        Border btn;
+        btn.Width(32.0);
+        btn.Height(32.0);
+        btn.CornerRadius(CornerRadius{6, 6, 6, 6});
+        btn.Background(SolidColorBrush(Color{0x01, 0x00, 0x00, 0x00}));
+        btn.VerticalAlignment(VerticalAlignment::Center);
+
+        if (auto wb = ExtractShellIconBitmap(it.fullPath)) {
+            Image ico;
+            ico.Source(wb);
+            ico.Width(24.0);
+            ico.Height(24.0);
+            ico.Stretch(Stretch::Uniform);
+            ico.HorizontalAlignment(HorizontalAlignment::Center);
+            ico.VerticalAlignment(VerticalAlignment::Center);
+            btn.Child(ico);
+        } else {
+            TextBlock fallback;
+            std::wstring dn = ShortcutDisplayName(it.name);
+            fallback.Text(dn.empty() ? L"★" : dn.substr(0, 1));
+            fallback.FontSize(14.0);
+            fallback.FontWeight(FontWeights::SemiBold());
+            fallback.Foreground(SolidColorBrush(fgText));
+            fallback.HorizontalAlignment(HorizontalAlignment::Center);
+            fallback.VerticalAlignment(VerticalAlignment::Center);
+            btn.Child(fallback);
+        }
+
+        ToolTipService::SetToolTip(btn, box_value(ShortcutDisplayName(it.name)));
+
+        std::wstring launchPath = it.fullPath;
+        btn.PointerEntered([btn, hoverBg](auto const&, auto const&) {
+            try { btn.Background(SolidColorBrush(hoverBg)); } catch (...) {}
+        });
+        btn.PointerExited([btn](auto const&, auto const&) {
+            try { btn.Background(SolidColorBrush(Color{0x01, 0x00, 0x00, 0x00})); } catch (...) {}
+        });
+        btn.PointerPressed([launchPath](auto const&, PointerRoutedEventArgs const& e) {
+            try {
+                e.Handled(true);
+                ShellExecuteW(nullptr, L"open", launchPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                g_shortcutsMode = false;
+                g_shortcutsLeaveTick = 0;
+                UpdateVisuals();
+            } catch (...) {}
+        });
+
+        g_shortcutsBox.Children().Append(btn);
+    }
+
+    // '+' button at the end to open the shortcuts folder in Explorer
+    Border btnAdd;
+    btnAdd.Width(30.0);
+    btnAdd.Height(30.0);
+    btnAdd.CornerRadius(CornerRadius{6, 6, 6, 6});
+    btnAdd.Background(SolidColorBrush(addBg));
+    btnAdd.VerticalAlignment(VerticalAlignment::Center);
+
+    TextBlock plusTxt;
+    plusTxt.Text(L"+");
+    plusTxt.FontFamily(FontFamily(L"Segoe UI Variable Text"));
+    plusTxt.FontSize(17.0);
+    plusTxt.FontWeight(FontWeights::SemiBold());
+    plusTxt.Foreground(SolidColorBrush(fgText));
+    plusTxt.HorizontalAlignment(HorizontalAlignment::Center);
+    plusTxt.VerticalAlignment(VerticalAlignment::Center);
+    plusTxt.Margin(Thickness{0, -2, 0, 0});
+    btnAdd.Child(plusTxt);
+
+    ToolTipService::SetToolTip(btnAdd, box_value(Tr(L"Open shortcuts folder", L"Открыть папку ярлыков")));
+    btnAdd.PointerEntered([btnAdd, hoverBg](auto const&, auto const&) {
+        try { btnAdd.Background(SolidColorBrush(hoverBg)); } catch (...) {}
+    });
+    btnAdd.PointerExited([btnAdd, addBg](auto const&, auto const&) {
+        try { btnAdd.Background(SolidColorBrush(addBg)); } catch (...) {}
+    });
+    btnAdd.PointerPressed([](auto const&, PointerRoutedEventArgs const& e) {
+        try {
+            e.Handled(true);
+            EnsureDirectoryRecursive(g_shortcutsDir);
+            ShellExecuteW(nullptr, L"open", g_shortcutsDir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            g_shortcutsMode = false;
+            g_shortcutsLeaveTick = 0;
+            UpdateVisuals();
+        } catch (...) {}
+    });
+
+    g_shortcutsBox.Children().Append(btnAdd);
+}
+
 void UpdateBubbleTargetWidth() {
     if (!g_bubble || !g_normalBox || !g_actionsBox) return;
     ModSettings cfg = GetSettingsCopy();
-    FrameworkElement active = (g_actionsBox.Visibility() == Visibility::Visible)
-        ? static_cast<FrameworkElement>(g_actionsBox)
-        : static_cast<FrameworkElement>(g_normalBox);
-    active.Measure(Size{static_cast<float>(cfg.bubbleWidth), 120.0f});
+    bool isShortcuts = (g_shortcutsBox && g_shortcutsBox.Visibility() == Visibility::Visible);
+    FrameworkElement active = isShortcuts
+        ? static_cast<FrameworkElement>(g_shortcutsBox)
+        : ((g_actionsBox.Visibility() == Visibility::Visible)
+            ? static_cast<FrameworkElement>(g_actionsBox)
+            : static_cast<FrameworkElement>(g_normalBox));
+    double maxW = isShortcuts ? std::max<double>(cfg.bubbleWidth, 640.0) : static_cast<double>(cfg.bubbleWidth);
+    active.Measure(Size{static_cast<float>(maxW), 120.0f});
     double contentW = static_cast<double>(active.DesiredSize().Width);
     // Horizontal padding (11 left + 11 right) + 2px border + 4px breathing room
-    double desired = std::clamp(std::ceil(contentW) + 28.0, 108.0, static_cast<double>(cfg.bubbleWidth));
+    double desired = std::clamp(std::ceil(contentW) + 28.0, 108.0, maxW);
     if (std::abs(desired - g_targetBubbleWidth) > 0.5) {
         g_targetBubbleWidth = desired;
         if (g_animTimer && !g_animTimer.IsEnabled()) {
@@ -4024,6 +4249,8 @@ void UpdateVisuals() {
             g_petBoxHovered = false;
             g_bubbleHovered = false;
             g_actionsMode = false;
+            g_shortcutsMode = false;
+            g_shortcutsLeaveTick = 0;
             if (g_host.Visibility() != Visibility::Collapsed) {
                 g_host.Visibility(Visibility::Collapsed);
             }
@@ -4181,19 +4408,39 @@ void UpdateVisuals() {
         RenderOverlayPose(effectivePose, dy);
     }
 
-    // Hover state machine for actions mode (grace period 520ms when moving pet -> bubble or near animated tail)
-    if (petHov) {
-        g_actionsMode = true;
+    // Hover state machine: Ctrl + hover opens quick shortcuts bar; plain hover on pet opens Tamagotchi actions
+    bool ctrlDown = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+    bool anyHov = petHov || g_bubbleHovered;
+    if (anyHov && ctrlDown) {
+        g_shortcutsMode = true;
+        g_shortcutsLeaveTick = 0;
+        g_actionsMode = false;
         g_actionsLeaveTick = 0;
-    } else if (g_actionsMode && !g_bubbleHovered) {
-        if (g_actionsLeaveTick == 0) {
-            g_actionsLeaveTick = nowTick;
-        } else if (nowTick - g_actionsLeaveTick > 520ULL) {
-            g_actionsMode = false;
+    } else if (g_shortcutsMode) {
+        if (anyHov) {
+            g_shortcutsLeaveTick = 0;
+        } else if (g_shortcutsLeaveTick == 0) {
+            g_shortcutsLeaveTick = nowTick;
+        } else if (nowTick - g_shortcutsLeaveTick > 520ULL) {
+            g_shortcutsMode = false;
+            g_shortcutsLeaveTick = 0;
+        }
+    }
+
+    if (!g_shortcutsMode) {
+        if (petHov) {
+            g_actionsMode = true;
+            g_actionsLeaveTick = 0;
+        } else if (g_actionsMode && !g_bubbleHovered) {
+            if (g_actionsLeaveTick == 0) {
+                g_actionsLeaveTick = nowTick;
+            } else if (nowTick - g_actionsLeaveTick > 520ULL) {
+                g_actionsMode = false;
+                g_actionsLeaveTick = 0;
+            }
+        } else if (g_actionsMode && g_bubbleHovered) {
             g_actionsLeaveTick = 0;
         }
-    } else if (g_actionsMode && g_bubbleHovered) {
-        g_actionsLeaveTick = 0;
     }
 
     // Decide what goes inside the speech bubble
@@ -4234,8 +4481,14 @@ void UpdateVisuals() {
         dispMood = std::clamp(static_cast<int>(std::round(g_tamaData.mood - hrs * 2.0)), 20, 100);
     }
 
-    if (g_actionsMode && !showOverrideMsg && !dlActive && !dlToast && !noPacksInstalled) {
+    if (g_shortcutsMode && g_shortcutsBox && !showOverrideMsg && !dlActive && !dlToast && !noPacksInstalled) {
+        RefreshShortcutsUi(false);
         g_normalBox.Visibility(Visibility::Collapsed);
+        g_actionsBox.Visibility(Visibility::Collapsed);
+        g_shortcutsBox.Visibility(Visibility::Visible);
+    } else if (g_actionsMode && !showOverrideMsg && !dlActive && !dlToast && !noPacksInstalled) {
+        g_normalBox.Visibility(Visibility::Collapsed);
+        if (g_shortcutsBox) g_shortcutsBox.Visibility(Visibility::Collapsed);
         g_actionsBox.Visibility(Visibility::Visible);
 
         std::wstring stats = L"Lv." + std::to_wstring(g_tamaData.level) +
@@ -4244,6 +4497,7 @@ void UpdateVisuals() {
         g_tamaStats.Text(stats);
     } else {
         g_actionsBox.Visibility(Visibility::Collapsed);
+        if (g_shortcutsBox) g_shortcutsBox.Visibility(Visibility::Collapsed);
         g_normalBox.Visibility(Visibility::Visible);
 
         std::wstring l1, l2;
@@ -4417,6 +4671,10 @@ void RemoveWidgetOnUiThread(bool keepOverlay = false) {
     g_line1 = nullptr;
     g_line2 = nullptr;
     g_actionsBox = nullptr;
+    g_shortcutsBox = nullptr;
+    g_shortcutsMode = false;
+    g_shortcutsLeaveTick = 0;
+    g_shortcutsSignature.clear();
     g_btnPet = nullptr;
     g_btnFeed = nullptr;
     g_btnPetText = nullptr;
@@ -4607,8 +4865,16 @@ bool InjectWidgetOnUiThread(FrameworkElement taskbarFrame, bool keepOverlay = fa
     actionsBox.Children().Append(btnRow);
     actionsBox.Children().Append(tamaStats);
 
+    // Quick shortcuts bar (shown on Ctrl + hover)
+    StackPanel shortcutsBox;
+    shortcutsBox.Orientation(Orientation::Horizontal);
+    shortcutsBox.VerticalAlignment(VerticalAlignment::Center);
+    shortcutsBox.Spacing(4);
+    shortcutsBox.Visibility(Visibility::Collapsed);
+
     bubbleContent.Children().Append(normalBox);
     bubbleContent.Children().Append(actionsBox);
+    bubbleContent.Children().Append(shortcutsBox);
     bubble.Child(bubbleContent);
 
     bubbleWrap.Children().Append(bubblePath);
@@ -4633,6 +4899,7 @@ bool InjectWidgetOnUiThread(FrameworkElement taskbarFrame, bool keepOverlay = fa
     g_line1 = line1;
     g_line2 = line2;
     g_actionsBox = actionsBox;
+    g_shortcutsBox = shortcutsBox;
     g_btnPet = btnPet;
     g_btnFeed = btnFeed;
     g_btnPetText = btnPetText;
@@ -4722,7 +4989,7 @@ bool InjectWidgetOnUiThread(FrameworkElement taskbarFrame, bool keepOverlay = fa
                 UpdateVisuals();
                 return;
             }
-            if (g_actionsMode) return;
+            if (g_actionsMode || g_shortcutsMode) return;
             e.Handled(true);
             // Cycle idle pose immediately + force quota refresh
             size_t idleCount = std::max<size_t>(1, g_activePack.idlePoses.size());
