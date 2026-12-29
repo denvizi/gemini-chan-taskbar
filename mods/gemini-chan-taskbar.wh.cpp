@@ -2,7 +2,7 @@
 // @id              gemini-chan-taskbar
 // @name            Gemini-chan Taskbar Pet
 // @description     Animated anime neko companion on the Windows 11 taskbar with Tamagotchi interactions, downloadable character packs, and optional Antigravity AI status & quota.
-// @version         1.7.5
+// @version         1.7.6
 // @author          denvizi
 // @github          https://github.com/denvizi
 // @homepage        https://github.com/denvizi/gemini-chan-taskbar
@@ -3180,19 +3180,40 @@ void DestroyOverlayWindow() {
 bool IsAntigravityRunning() {
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap == INVALID_HANDLE_VALUE) return true;
+    std::unordered_set<DWORD> agyPids;
     PROCESSENTRY32W pe{};
     pe.dwSize = sizeof(pe);
-    bool found = false;
     if (Process32FirstW(snap, &pe)) {
         do {
             if (_wcsicmp(pe.szExeFile, L"Antigravity.exe") == 0) {
-                found = true;
-                break;
+                agyPids.insert(pe.th32ProcessID);
             }
         } while (Process32NextW(snap, &pe));
     }
     CloseHandle(snap);
-    return found;
+    if (agyPids.empty()) return false;
+
+    // Electron/Antigravity can leave headless background helper processes alive after closing the window.
+    // Check for at least one real visible top-level Antigravity window (minimized windows still have WS_VISIBLE!).
+    struct EnumCtx {
+        const std::unordered_set<DWORD>* pids;
+        bool hasVisibleWindow = false;
+    } ctx{&agyPids, false};
+
+    EnumWindows([](HWND hwnd, LPARAM lp) -> BOOL {
+        auto* c = reinterpret_cast<EnumCtx*>(lp);
+        DWORD pid = 0;
+        GetWindowThreadProcessId(hwnd, &pid);
+        if (c->pids->find(pid) == c->pids->end()) return TRUE;
+        if (!IsWindowVisible(hwnd)) return TRUE;
+        if (GetWindow(hwnd, GW_OWNER) != nullptr) return TRUE;
+        if ((GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) != 0) return TRUE;
+        if (GetWindowTextLengthW(hwnd) <= 0) return TRUE;
+        c->hasVisibleWindow = true;
+        return FALSE;
+    }, reinterpret_cast<LPARAM>(&ctx));
+
+    return ctx.hasVisibleWindow;
 }
 
 void LaunchAntigravityApp() {
