@@ -2,7 +2,7 @@
 // @id              gemini-chan-taskbar
 // @name            Gemini-chan Taskbar Pet
 // @description     Animated anime neko companion on the Windows 11 taskbar with Tamagotchi interactions, downloadable character packs, and optional Antigravity AI status & quota.
-// @version         1.7.2
+// @version         1.7.3
 // @author          denvizi
 // @github          https://github.com/denvizi
 // @homepage        https://github.com/denvizi/gemini-chan-taskbar
@@ -3003,20 +3003,21 @@ LRESULT OverlayWndProcInner(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 int lx = static_cast<int>(static_cast<short>(LOWORD(lParam)));
                 int ly = static_cast<int>(static_cast<short>(HIWORD(lParam)));
                 uint64_t now = GetTickCount64();
-                if (g_lastMoveTick != 0 && (now - g_lastMoveTick) <= 450ULL) {
+                if (g_lastMoveTick != 0 && (now - g_lastMoveTick) <= 550ULL) {
                     int dx = lx - g_lastMoveX;
                     int dy = ly - g_lastMoveY;
                     double dist = std::hypot(static_cast<double>(dx), static_cast<double>(dy));
 
                     // 1) Rapid horizontal shake -> startled/ticklish hop + '!' sparkle burst
-                    if (std::abs(dx) >= 4) {
+                    if (std::abs(dx) >= 6) {
                         int dir = (dx > 0) ? 1 : -1;
                         if (g_lastMoveDirX != 0 && dir != g_lastMoveDirX) {
                             g_shakeFlips++;
+                            if (g_shakeFlips >= 2) g_rubDist = 0.0; // active shake suppresses gentle rub
                         }
                         g_lastMoveDirX = dir;
                         g_shakeDist += std::abs(dx);
-                        if (g_shakeFlips >= 4 && g_shakeDist >= 42.0 && (now - g_lastShakeTick) > 4000ULL) {
+                        if (g_shakeFlips >= 3 && g_shakeDist >= 48.0 && (now - g_lastShakeTick) > 3500ULL) {
                             g_lastShakeTick = now;
                             g_shakeFlips = 0;
                             g_shakeDist = 0.0;
@@ -3062,11 +3063,12 @@ LRESULT OverlayWndProcInner(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         }
                     }
 
-                    // 2) Gentle head-rub over upper 58% of sprite -> floating hearts + petting purr
-                    if (ly >= g_overlayPadTop && ly <= g_overlayPadTop + static_cast<int>(std::max(40, g_lastPetPhysH) * 0.58) &&
-                        dist > 1.5 && dist < 35.0) {
+                    // 2) Gentle slow head-rub over upper 55% of sprite (suppressed during fast movement / shake)
+                    if (g_shakeFlips < 2 &&
+                        ly >= g_overlayPadTop && ly <= g_overlayPadTop + static_cast<int>(std::max(40, g_lastPetPhysH) * 0.55) &&
+                        dist > 1.0 && dist <= 12.0) {
                         g_rubDist += dist;
-                        if (g_rubDist >= 55.0 && (now - g_lastRubHeartTick) > 280ULL) {
+                        if (g_rubDist >= 160.0 && (now - g_lastRubHeartTick) > 420ULL) {
                             g_rubDist = 0.0;
                             g_lastRubHeartTick = now;
                             if (g_particles.size() < 24) {
