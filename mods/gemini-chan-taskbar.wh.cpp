@@ -2,7 +2,7 @@
 // @id              gemini-chan-taskbar
 // @name            Gemini-chan Taskbar Pet
 // @description     Animated anime neko companion on the Windows 11 taskbar with Tamagotchi interactions, downloadable character packs, and optional Antigravity AI status & quota.
-// @version         1.6.8
+// @version         1.6.9
 // @author          denvizi
 // @github          https://github.com/denvizi
 // @homepage        https://github.com/denvizi/gemini-chan-taskbar
@@ -2226,15 +2226,14 @@ bool IsNativeTaskbarObstacle(FrameworkElement const& el) {
            type == L"SystemTray.CopilotIcon";
 }
 
-bool CheckTaskbarOverlapNode(FrameworkElement const& el,
-                             FrameworkElement const& root,
-                             double rootH,
-                             double myLeft,
-                             double myRight,
-                             int depth) {
-    if (!el || depth <= 0) return false;
-    if (el.Name() == kWidgetName) return false;
-    if (el.Visibility() != Visibility::Visible || el.Opacity() <= 0.0) return false;
+void CollectTaskbarObstaclesNode(FrameworkElement const& el,
+                                 FrameworkElement const& root,
+                                 double rootH,
+                                 std::vector<std::pair<double, double>>& out,
+                                 int depth) {
+    if (!el || depth <= 0) return;
+    if (el.Name() == kWidgetName) return;
+    if (el.Visibility() != Visibility::Visible || el.Opacity() <= 0.0) return;
 
     if (IsNativeTaskbarObstacle(el)) {
         double w = el.ActualWidth();
@@ -2244,31 +2243,29 @@ bool CheckTaskbarOverlapNode(FrameworkElement const& el,
                 auto rect = el.TransformToVisual(root).TransformBounds(
                     Rect{0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h)});
                 if (std::isfinite(rect.X) && std::isfinite(rect.Width) &&
-                    std::isfinite(rect.Y) && std::isfinite(rect.Height)) {
-                    if (rect.Y < rootH && (rect.Y + rect.Height) > 0.0 &&
-                        rect.X < (myRight + 4.0) && (rect.X + rect.Width) > (myLeft - 4.0)) {
-                        return true;
-                    }
+                    std::isfinite(rect.Y) && std::isfinite(rect.Height) &&
+                    rect.Y < rootH && (rect.Y + rect.Height) > 0.0) {
+                    out.emplace_back(static_cast<double>(rect.X), static_cast<double>(rect.X + rect.Width));
                 }
             } catch (...) {}
         }
-        return false;
+        return;
     }
 
     int count = VisualTreeHelper::GetChildrenCount(el);
     for (int i = 0; i < count; i++) {
         auto child = VisualTreeHelper::GetChild(el, i).try_as<FrameworkElement>();
-        if (child && CheckTaskbarOverlapNode(child, root, rootH, myLeft, myRight, depth - 1)) {
-            return true;
-        }
+        if (child) CollectTaskbarObstaclesNode(child, root, rootH, out, depth - 1);
     }
-    return false;
 }
 
-bool CheckTaskbarOverlap(double myLeft, double myRight) {
-    if (!g_rootGrid) return false;
+void CollectTaskbarObstacleIntervals(std::vector<std::pair<double, double>>& out, double* outRootW = nullptr) {
+    out.clear();
+    if (!g_rootGrid) return;
+    double rootW = g_rootGrid.ActualWidth();
     double rootH = g_rootGrid.ActualHeight();
     if (!std::isfinite(rootH) || rootH <= 0.0) rootH = g_taskbarHeight;
+    if (outRootW) *outRootW = (std::isfinite(rootW) && rootW > 0.0) ? rootW : 1920.0;
 
     FrameworkElement searchRoot = g_rootGrid;
     try {
@@ -2279,7 +2276,79 @@ bool CheckTaskbarOverlap(double myLeft, double myRight) {
         }
     } catch (...) {}
 
-    return CheckTaskbarOverlapNode(searchRoot, g_rootGrid, rootH, myLeft, myRight, 14);
+    CollectTaskbarObstaclesNode(searchRoot, g_rootGrid, rootH, out, 14);
+}
+
+bool CheckTaskbarOverlap(double myLeft, double myRight) {
+    std::vector<std::pair<double, double>> obs;
+    CollectTaskbarObstacleIntervals(obs);
+    for (const auto& iv : obs) {
+        if (iv.first < (myRight + 4.0) && iv.second > (myLeft - 4.0)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+double GetCurrentWidgetLogicalWidth() {
+    if (g_appMode == AppMode::Collapsed) return 56.0;
+    return std::max(56.0, g_targetPetBoxWidth) + 10.0 + std::max(108.0, g_targetBubbleWidth);
+}
+
+// Clamps/snaps a desired leftOffset to the nearest non-overlapping free gap on the taskbar
+// so middle-click dragging can never drop the widget into an auto-hide zone.
+int FindNearestFreeLeftOffset(int desiredLeft, int fallbackLeft) {
+    if (!g_rootGrid) return desiredLeft;
+    std::vector<std::pair<double, double>> obs;
+    double rootW = 1920.0;
+    CollectTaskbarObstacleIntervals(obs, &rootW);
+
+    double widgetW = GetCurrentWidgetLogicalWidth();
+    double maxLeft = std::max(0.0, rootW - widgetW);
+    double desired = std::clamp(static_cast<double>(desiredLeft), 0.0, maxLeft);
+    constexpr double kPad = 5.0; // slightly wider than 4px hide threshold for zero edge flicker
+
+    if (obs.empty()) return static_cast<int>(std::round(desired));
+
+    // Expand each obstacle by kPad on both sides and merge overlapping intervals
+    std::vector<std::pair<double, double>> blocked;
+    blocked.reserve(obs.size());
+    for (const auto& iv : obs) {
+        blocked.emplace_back(std::max(0.0, iv.first - kPad), std::min(rootW, iv.second + kPad));
+    }
+    std::sort(blocked.begin(), blocked.end());
+    std::vector<std::pair<double, double>> merged;
+    for (const auto& iv : blocked) {
+        if (merged.empty() || iv.first > merged.back().second) {
+            merged.push_back(iv);
+        } else {
+            merged.back().second = std::max(merged.back().second, iv.second);
+        }
+    }
+
+    // Collect free gaps between merged blocked intervals and pick the valid position closest to desired
+    bool found = false;
+    double bestPos = static_cast<double>(fallbackLeft);
+    double bestDist = 1e18;
+    auto considerGap = [&](double gStart, double gEnd) {
+        if (gEnd - gStart < widgetW) return;
+        double cand = std::clamp(desired, gStart, gEnd - widgetW);
+        double dist = std::abs(cand - desired);
+        if (dist < bestDist) {
+            bestDist = dist;
+            bestPos = cand;
+            found = true;
+        }
+    };
+
+    double cursor = 0.0;
+    for (const auto& iv : merged) {
+        if (iv.first > cursor) considerGap(cursor, iv.first);
+        cursor = std::max(cursor, iv.second);
+    }
+    if (cursor < rootW) considerGap(cursor, rootW);
+
+    return found ? std::max(0, static_cast<int>(std::round(bestPos))) : fallbackLeft;
 }
 
 // Forward declarations for OverlayWndProc
@@ -2375,6 +2444,16 @@ void UpdateOverlayDrag() {
     int clampedPhysX = std::clamp(rawPhysLeft, static_cast<int>(tbRect.left), maxPhysLeft);
     int newLeftLogical = std::max(0, static_cast<int>(std::round((clampedPhysX - tbRect.left) / scale)));
 
+    // Prevent dragging into crowded taskbar button areas where the widget would auto-hide:
+    // snap smoothly to the nearest available free position on the current taskbar!
+    if (targetTb == g_taskbarWindow && GetSettingsCopy().hideOnTaskbarOverlap) {
+        int safeLeft = FindNearestFreeLeftOffset(newLeftLogical, g_dragCurLeftOffset);
+        if (safeLeft != newLeftLogical) {
+            newLeftLogical = safeLeft;
+            clampedPhysX = tbRect.left + static_cast<int>(std::round(newLeftLogical * scale));
+        }
+    }
+
     int lift = static_cast<int>(std::round(6.0 * scale));
     int physY;
     if (g_appMode == AppMode::Collapsed) {
@@ -2417,6 +2496,10 @@ void EndOverlayDrag(bool commit) {
     int finalLeft = commit ? g_dragCurLeftOffset : g_dragOrigLeftOffset;
     int finalMon = commit ? g_dragCurMonitor : g_dragOrigMonitor;
     HWND finalTb = commit ? g_dragCurTaskbar : g_taskbarWindow;
+
+    if (commit && finalTb == g_taskbarWindow && GetSettingsCopy().hideOnTaskbarOverlap) {
+        finalLeft = FindNearestFreeLeftOffset(finalLeft, g_dragOrigLeftOffset);
+    }
 
     {
         std::lock_guard lock(g_settingsMutex);
