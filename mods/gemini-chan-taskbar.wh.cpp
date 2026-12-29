@@ -2,7 +2,7 @@
 // @id              gemini-chan-taskbar
 // @name            Gemini-chan Taskbar Pet
 // @description     Animated anime neko companion on the Windows 11 taskbar with Tamagotchi interactions, downloadable character packs, and optional Antigravity AI status & quota.
-// @version         1.6.7
+// @version         1.6.8
 // @author          denvizi
 // @github          https://github.com/denvizi
 // @homepage        https://github.com/denvizi/gemini-chan-taskbar
@@ -81,6 +81,11 @@ A native XAML + layered GDI+ animated companion sitting on the empty left side o
   $name:ru: Сворачивать в значок Gemini при закрытии Antigravity
   $description: Only applies when Antigravity is installed. Collapses the pet into a clickable Gemini star launcher.
   $description:ru: Работает, если установлен Antigravity. Сворачивает питомца в значок Gemini для запуска по клику.
+- hideOnTaskbarOverlap: true
+  $name: Hide when taskbar fills up
+  $name:ru: Скрывать при заполнении панели задач
+  $description: Automatically hides the character and speech bubble whenever taskbar buttons overlap its area.
+  $description:ru: Автоматически полностью скрывает питомца и облачко, когда кнопки на панели задач доходят до него.
 - uiLanguage: auto
   $name: Interface language
   $name:ru: Язык интерфейса
@@ -234,6 +239,7 @@ struct ModSettings {
     int sleepMinutes = 10;
     bool darkBubble = false;
     bool collapseWhenClosed = true;
+    bool hideOnTaskbarOverlap = true;
     std::wstring uiLanguage = L"auto";
     std::wstring characterPack = L"auto";
     std::wstring packsRepoBaseUrl = L"https://raw.githubusercontent.com/denvizi/gemini-chan-taskbar/main";
@@ -443,6 +449,7 @@ bool g_bubbleHovered = false;
 bool g_actionsMode = false;
 uint64_t g_actionsLeaveTick = 0;
 uint64_t g_wakeUntilTick = 0;
+bool g_hiddenByTaskbarOverlap = false;
 
 bool IsPetHovered() {
     return g_overlayHovered || g_petBoxHovered;
@@ -677,6 +684,7 @@ void LoadSettings() {
     s.sleepMinutes = std::clamp(Wh_GetIntSetting(L"sleepMinutes"), 2, 120);
     s.darkBubble = Wh_GetIntSetting(L"darkBubble") != 0;
     s.collapseWhenClosed = Wh_GetIntSetting(L"collapseWhenClosed") != 0;
+    s.hideOnTaskbarOverlap = Wh_GetIntSetting(L"hideOnTaskbarOverlap") != 0;
     if (PCWSTR lang = Wh_GetStringSetting(L"uiLanguage")) {
         s.uiLanguage = lang;
         Wh_FreeStringSetting(lang);
@@ -2201,6 +2209,79 @@ bool IsFullscreenAppActive() {
     return ctx.found;
 }
 
+bool IsNativeTaskbarObstacle(FrameworkElement const& el) {
+    if (!el) return false;
+    auto name = el.Name();
+    if (name == L"SystemTrayFrame") return true;
+    auto type = winrt::get_class_name(el);
+    return type == L"SystemTray.SystemTrayFrame" ||
+           type == L"Taskbar.StartButton" ||
+           type == L"Taskbar.SearchBoxButton" ||
+           type == L"Taskbar.SearchBoxLaunchListButton" ||
+           type == L"Taskbar.TaskViewButton" ||
+           type == L"Taskbar.TaskListButton" ||
+           type == L"Taskbar.ExperienceToggleButton" ||
+           type == L"Taskbar.OverflowToggleButton" ||
+           type == L"Taskbar.AugmentedEntryPointButton" ||
+           type == L"SystemTray.CopilotIcon";
+}
+
+bool CheckTaskbarOverlapNode(FrameworkElement const& el,
+                             FrameworkElement const& root,
+                             double rootH,
+                             double myLeft,
+                             double myRight,
+                             int depth) {
+    if (!el || depth <= 0) return false;
+    if (el.Name() == kWidgetName) return false;
+    if (el.Visibility() != Visibility::Visible || el.Opacity() <= 0.0) return false;
+
+    if (IsNativeTaskbarObstacle(el)) {
+        double w = el.ActualWidth();
+        double h = el.ActualHeight();
+        if (std::isfinite(w) && w > 1.0 && std::isfinite(h) && h > 1.0) {
+            try {
+                auto rect = el.TransformToVisual(root).TransformBounds(
+                    Rect{0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h)});
+                if (std::isfinite(rect.X) && std::isfinite(rect.Width) &&
+                    std::isfinite(rect.Y) && std::isfinite(rect.Height)) {
+                    if (rect.Y < rootH && (rect.Y + rect.Height) > 0.0 &&
+                        rect.X < (myRight + 4.0) && (rect.X + rect.Width) > (myLeft - 4.0)) {
+                        return true;
+                    }
+                }
+            } catch (...) {}
+        }
+        return false;
+    }
+
+    int count = VisualTreeHelper::GetChildrenCount(el);
+    for (int i = 0; i < count; i++) {
+        auto child = VisualTreeHelper::GetChild(el, i).try_as<FrameworkElement>();
+        if (child && CheckTaskbarOverlapNode(child, root, rootH, myLeft, myRight, depth - 1)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool CheckTaskbarOverlap(double myLeft, double myRight) {
+    if (!g_rootGrid) return false;
+    double rootH = g_rootGrid.ActualHeight();
+    if (!std::isfinite(rootH) || rootH <= 0.0) rootH = g_taskbarHeight;
+
+    FrameworkElement searchRoot = g_rootGrid;
+    try {
+        if (auto xaml = g_rootGrid.XamlRoot()) {
+            if (auto content = xaml.Content().try_as<FrameworkElement>()) {
+                searchRoot = content;
+            }
+        }
+    } catch (...) {}
+
+    return CheckTaskbarOverlapNode(searchRoot, g_rootGrid, rootH, myLeft, myRight, 14);
+}
+
 // Forward declarations for OverlayWndProc
 void UpdateVisuals();
 void StartCollapseAnimation(bool manual);
@@ -2684,7 +2765,8 @@ void CommitOverlayCanvas(int physX, int physY, int physW, int physH,
 }
 
 void RenderCollapsedGeminiStar() {
-    if (!g_taskbarWindow || !IsWindow(g_taskbarWindow) || !IsWindowVisible(g_taskbarWindow) || IsFullscreenAppActive()) {
+    if (!g_taskbarWindow || !IsWindow(g_taskbarWindow) || !IsWindowVisible(g_taskbarWindow) ||
+        IsFullscreenAppActive() || g_hiddenByTaskbarOverlap) {
         if (g_overlayWnd && IsWindowVisible(g_overlayWnd)) ShowWindow(g_overlayWnd, SW_HIDE);
         return;
     }
@@ -3075,7 +3157,7 @@ bool StepSwapSparkleAnimation() {
         return false;
     }
     ModSettings cfg = GetSettingsCopy();
-    if (!cfg.overflowTaskbar || !IsWindowVisible(g_taskbarWindow) || IsFullscreenAppActive()) {
+    if (!cfg.overflowTaskbar || !IsWindowVisible(g_taskbarWindow) || IsFullscreenAppActive() || g_hiddenByTaskbarOverlap) {
         g_swapAnimActive = false;
         return false;
     }
@@ -3165,7 +3247,7 @@ void RenderOverlayPose(const std::wstring& poseKey, double bounceLogicalY) {
 
     if (g_petImage) g_petImage.Visibility(Visibility::Collapsed);
 
-    if (!IsWindowVisible(g_taskbarWindow) || IsFullscreenAppActive()) {
+    if (!IsWindowVisible(g_taskbarWindow) || IsFullscreenAppActive() || g_hiddenByTaskbarOverlap) {
         if (g_overlayWnd && IsWindowVisible(g_overlayWnd)) ShowWindow(g_overlayWnd, SW_HIDE);
         return;
     }
@@ -3489,6 +3571,36 @@ void UpdateVisuals() {
 
     ModSettings cfg = GetSettingsCopy();
     uint64_t nowTick = GetTickCount64();
+
+    // Auto-hide completely when Windows taskbar buttons reach and overlap our widget area
+    if (cfg.hideOnTaskbarOverlap) {
+        double myLeft = static_cast<double>(cfg.leftOffset);
+        double myRight = (g_appMode == AppMode::Collapsed)
+            ? (myLeft + 56.0)
+            : (myLeft + std::max(56.0, g_targetPetBoxWidth) + kTailWidth + std::max(108.0, g_targetBubbleWidth));
+        bool overlapped = CheckTaskbarOverlap(myLeft, myRight);
+        if (overlapped) {
+            g_hiddenByTaskbarOverlap = true;
+            g_overlayHovered = false;
+            g_petBoxHovered = false;
+            g_bubbleHovered = false;
+            g_actionsMode = false;
+            if (g_host.Visibility() != Visibility::Collapsed) {
+                g_host.Visibility(Visibility::Collapsed);
+            }
+            if (g_overlayWnd && IsWindowVisible(g_overlayWnd)) {
+                ShowWindow(g_overlayWnd, SW_HIDE);
+            }
+            return;
+        }
+    }
+    if (g_hiddenByTaskbarOverlap) {
+        g_hiddenByTaskbarOverlap = false;
+        g_lastOverlayPose.clear();
+        if (g_host.Visibility() != Visibility::Visible) {
+            g_host.Visibility(Visibility::Visible);
+        }
+    }
 
     // Check Antigravity.exe running state every ~1.25s (5 ticks of 250ms), only if Antigravity is actually installed
     bool agyInstalled = IsAntigravityInstalled();
