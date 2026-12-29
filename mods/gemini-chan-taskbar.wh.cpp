@@ -2,7 +2,7 @@
 // @id              gemini-chan-taskbar
 // @name            Gemini-chan Taskbar Pet
 // @description     Animated anime neko companion on the Windows 11 taskbar with Tamagotchi interactions, downloadable character packs, and optional Antigravity AI status & quota.
-// @version         1.7.1
+// @version         1.7.2
 // @author          denvizi
 // @github          https://github.com/denvizi
 // @homepage        https://github.com/denvizi/gemini-chan-taskbar
@@ -86,6 +86,11 @@ A native XAML + layered GDI+ animated companion sitting on the empty left side o
   $name:ru: Скрывать при заполнении панели задач
   $description: Automatically hides the character and speech bubble whenever taskbar buttons overlap its area.
   $description:ru: Автоматически полностью скрывает питомца и облачко, когда кнопки на панели задач доходят до него.
+- aliveReactions: true
+  $name: Alive reactions & easter eggs
+  $name:ru: Живые реакции и пасхалки
+  $description: Head-rub hearts, startled reaction on cursor shake, flying Gemini star (+3 XP), time-of-day greetings, and subtle cursor lean.
+  $description:ru: Сердечки при поглаживании макушки, испуг от тряски мышкой, пролетающая звёздочка (+3 XP), фразы по времени суток и лёгкий наклон к курсору.
 - shortcutsTrigger: ctrl_hover
   $name: Quick shortcuts trigger
   $name:ru: Открытие панели ярлыков
@@ -255,6 +260,7 @@ struct ModSettings {
     bool darkBubble = false;
     bool collapseWhenClosed = true;
     bool hideOnTaskbarOverlap = true;
+    bool aliveReactions = true;
     std::wstring shortcutsTrigger = L"ctrl_hover";
     std::wstring uiLanguage = L"auto";
     std::wstring characterPack = L"auto";
@@ -446,6 +452,53 @@ int g_lastOverlayY = -99999;
 int g_lastOverlayW = 0;
 int g_lastOverlayH = 0;
 uint64_t g_lastTopmostTick = 0;
+
+// Alive reactions & easter eggs state (UI thread only)
+enum class AliveParticleKind { Heart, Sparkle, Exclaim };
+struct AliveParticle {
+    AliveParticleKind kind = AliveParticleKind::Sparkle;
+    float x = 0.0f;
+    float y = 0.0f;
+    float vx = 0.0f;
+    float vy = 0.0f;
+    float size = 8.0f;
+    float age = 0.0f;
+    float maxAge = 0.9f;
+    float rot = 0.0f;
+    Gdiplus::Color color{255, 255, 110, 165};
+};
+struct FlyingStarState {
+    bool active = false;
+    uint64_t startTick = 0;
+    uint64_t nextSpawnTick = 0;
+    float durationMs = 4200.0f;
+    bool leftToRight = true;
+    float curX = 0.0f;
+    float curY = 0.0f;
+};
+[[clang::no_destroy]] std::vector<AliveParticle> g_particles;
+FlyingStarState g_flyStar;
+int g_overlayPadLeft = 0;
+int g_overlayPadTop = 0;
+int g_lastPetPhysW = 0;
+int g_lastPetPhysH = 0;
+double g_curLeanDeg = 0.0;
+double g_targetLeanDeg = 0.0;
+double g_lastRenderedLeanDeg = 0.0;
+uint64_t g_hopStartTick = 0;
+uint64_t g_lastFxStepTick = 0;
+int g_lastMoveX = -9999;
+int g_lastMoveY = -9999;
+uint64_t g_lastMoveTick = 0;
+int g_lastMoveDirX = 0;
+int g_shakeFlips = 0;
+double g_shakeDist = 0.0;
+double g_rubDist = 0.0;
+uint64_t g_lastShakeTick = 0;
+uint64_t g_lastRubHeartTick = 0;
+uint64_t g_lastRubXpTick = 0;
+uint32_t g_shakePhraseIdx = 0;
+uint64_t g_lastTodGreetTick = 0;
 
 // Event tokens
 event_token g_timerToken{};
@@ -724,6 +777,7 @@ void LoadSettings() {
     s.darkBubble = Wh_GetIntSetting(L"darkBubble") != 0;
     s.collapseWhenClosed = Wh_GetIntSetting(L"collapseWhenClosed") != 0;
     s.hideOnTaskbarOverlap = Wh_GetIntSetting(L"hideOnTaskbarOverlap") != 0;
+    s.aliveReactions = Wh_GetIntSetting(L"aliveReactions") != 0;
     if (PCWSTR st = Wh_GetStringSetting(L"shortcutsTrigger")) {
         s.shortcutsTrigger = st;
         Wh_FreeStringSetting(st);
@@ -2715,7 +2769,7 @@ void BeginOverlayDrag() {
     g_dragCurTaskbar = g_taskbarWindow;
     g_dragOrigTaskbar = g_taskbarWindow;
     g_pendingDragReattachTb = nullptr;
-    g_dragGrabOffsetPhysX = pt.x - ovRect.left;
+    g_dragGrabOffsetPhysX = pt.x - (ovRect.left + g_overlayPadLeft);
     g_overlayHovered = false;
     g_petBoxHovered = false;
     g_bubbleHovered = false;
@@ -2798,9 +2852,9 @@ void UpdateOverlayDrag() {
     g_dragCurTaskbar = targetTb;
     g_dragCurLeftOffset = newLeftLogical;
 
-    SetWindowPos(g_overlayWnd, HWND_TOPMOST, clampedPhysX, physY, 0, 0,
+    SetWindowPos(g_overlayWnd, HWND_TOPMOST, clampedPhysX - g_overlayPadLeft, physY, 0, 0,
                  SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    g_lastOverlayX = clampedPhysX;
+    g_lastOverlayX = clampedPhysX - g_overlayPadLeft;
     g_lastOverlayY = physY;
 
     // Slide XAML speech bubble live in lockstep; when crossing to another monitor,
@@ -2945,10 +2999,131 @@ LRESULT OverlayWndProcInner(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     UpdateVisuals();
                 }
             }
+            if (g_appMode == AppMode::Expanded && GetSettingsCopy().aliveReactions) {
+                int lx = static_cast<int>(static_cast<short>(LOWORD(lParam)));
+                int ly = static_cast<int>(static_cast<short>(HIWORD(lParam)));
+                uint64_t now = GetTickCount64();
+                if (g_lastMoveTick != 0 && (now - g_lastMoveTick) <= 450ULL) {
+                    int dx = lx - g_lastMoveX;
+                    int dy = ly - g_lastMoveY;
+                    double dist = std::hypot(static_cast<double>(dx), static_cast<double>(dy));
+
+                    // 1) Rapid horizontal shake -> startled/ticklish hop + '!' sparkle burst
+                    if (std::abs(dx) >= 4) {
+                        int dir = (dx > 0) ? 1 : -1;
+                        if (g_lastMoveDirX != 0 && dir != g_lastMoveDirX) {
+                            g_shakeFlips++;
+                        }
+                        g_lastMoveDirX = dir;
+                        g_shakeDist += std::abs(dx);
+                        if (g_shakeFlips >= 4 && g_shakeDist >= 42.0 && (now - g_lastShakeTick) > 4000ULL) {
+                            g_lastShakeTick = now;
+                            g_shakeFlips = 0;
+                            g_shakeDist = 0.0;
+                            g_rubDist = 0.0;
+                            g_hopStartTick = now;
+                            float hx = static_cast<float>(g_overlayPadLeft) + std::max(24, g_lastPetPhysW) * 0.5f;
+                            float hy = static_cast<float>(std::max(14, g_overlayPadTop));
+                            AliveParticle ex;
+                            ex.kind = AliveParticleKind::Exclaim;
+                            ex.x = hx + 8.0f;
+                            ex.y = hy;
+                            ex.vy = -18.0f;
+                            ex.size = 12.0f;
+                            ex.maxAge = 0.85f;
+                            ex.color = Gdiplus::Color(255, 255, 105, 155);
+                            if (g_particles.size() < 24) g_particles.push_back(ex);
+                            for (int i = 0; i < 4 && g_particles.size() < 24; i++) {
+                                AliveParticle sp;
+                                sp.kind = AliveParticleKind::Sparkle;
+                                float ang = -2.6f + i * 0.65f;
+                                sp.x = hx;
+                                sp.y = hy + 4.0f;
+                                sp.vx = std::cos(ang) * 34.0f;
+                                sp.vy = std::sin(ang) * 28.0f - 12.0f;
+                                sp.size = 6.5f;
+                                sp.maxAge = 0.72f;
+                                sp.color = g_activePack.starColors[i % 3];
+                                g_particles.push_back(sp);
+                            }
+                            static constexpr const wchar_t* kEnShake[3] = {
+                                L"Hey, don't scare me!", L"H-hey, that tickles!", L"Whoa, what happened?!"
+                            };
+                            static constexpr const wchar_t* kRuShake[3] = {
+                                L"Эй, не пугай так!", L"Ой, щекотно же!", L"Ого, что случилось?!"
+                            };
+                            uint32_t idx = (g_shakePhraseIdx++) % 3U;
+                            g_overrideMsg1 = Tr(kEnShake[idx], kRuShake[idx]);
+                            g_overrideMsg2 = Tr(L"My ears are sensitive~", L"У меня чувствительные ушки~");
+                            g_overrideMsgUntil = now + 2400ULL;
+                            g_wakeUntilTick = now + 12000ULL;
+                            if (g_animTimer && !g_animTimer.IsEnabled()) g_animTimer.Start();
+                            UpdateVisuals();
+                        }
+                    }
+
+                    // 2) Gentle head-rub over upper 58% of sprite -> floating hearts + petting purr
+                    if (ly >= g_overlayPadTop && ly <= g_overlayPadTop + static_cast<int>(std::max(40, g_lastPetPhysH) * 0.58) &&
+                        dist > 1.5 && dist < 35.0) {
+                        g_rubDist += dist;
+                        if (g_rubDist >= 55.0 && (now - g_lastRubHeartTick) > 280ULL) {
+                            g_rubDist = 0.0;
+                            g_lastRubHeartTick = now;
+                            if (g_particles.size() < 24) {
+                                AliveParticle hrt;
+                                hrt.kind = AliveParticleKind::Heart;
+                                hrt.x = static_cast<float>(lx) + static_cast<float>((static_cast<int>(now % 13) - 6));
+                                hrt.y = static_cast<float>(ly) - 4.0f;
+                                hrt.vx = static_cast<float>((static_cast<int>((now / 7) % 15) - 7)) * 1.4f;
+                                hrt.vy = -26.0f;
+                                hrt.size = 7.5f + static_cast<float>(now % 3);
+                                hrt.maxAge = 0.95f;
+                                hrt.color = (now % 2 == 0)
+                                    ? Gdiplus::Color(255, 255, 107, 157)
+                                    : Gdiplus::Color(255, 255, 145, 188);
+                                g_particles.push_back(hrt);
+                            }
+                            g_overridePose = L"petting";
+                            g_overridePoseUntil = now + 2200ULL;
+                            g_wakeUntilTick = now + 12000ULL;
+                            if ((now - g_lastRubXpTick) > 6500ULL) {
+                                g_lastRubXpTick = now;
+                                g_tamaData.mood = std::clamp(g_tamaData.mood + 3, 0, 100);
+                                g_tamaData.xp += 2;
+                                g_tamaData.xpNext = std::max(50, 100 + (std::clamp(g_tamaData.level, 1, 9999) - 1) * 50);
+                                if (g_tamaData.xp >= g_tamaData.xpNext && g_tamaData.level < 9999) {
+                                    g_tamaData.xp -= g_tamaData.xpNext;
+                                    g_tamaData.level += 1;
+                                    g_tamaData.xpNext = std::max(50, 100 + (g_tamaData.level - 1) * 50);
+                                }
+                                g_tamaData.lastUpdateMs = NowEpochMs();
+                                SaveTamagotchi();
+                                g_overrideMsg1 = Tr(L"Purr~ ♡", L"Мурр~ ♡");
+                                g_overrideMsg2 = Tr(L"Right behind the ears~", L"За ушками самое то~");
+                                g_overrideMsgUntil = now + 2000ULL;
+                            }
+                            if (g_animTimer && !g_animTimer.IsEnabled()) g_animTimer.Start();
+                            UpdateVisuals();
+                        }
+                    }
+                } else {
+                    g_shakeFlips = 0;
+                    g_shakeDist = 0.0;
+                    g_rubDist = 0.0;
+                    g_lastMoveDirX = 0;
+                }
+                g_lastMoveX = lx;
+                g_lastMoveY = ly;
+                g_lastMoveTick = now;
+            }
             return 0;
 
         case WM_MOUSELEAVE:
             g_overlayMouseTracked = false;
+            g_shakeFlips = 0;
+            g_shakeDist = 0.0;
+            g_rubDist = 0.0;
+            g_lastMoveDirX = 0;
             if (!g_isDragging && g_overlayHovered) {
                 g_overlayHovered = false;
                 if (g_appMode == AppMode::Collapsed) {
@@ -2961,6 +3136,51 @@ LRESULT OverlayWndProcInner(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_LBUTTONDOWN:
             if (g_isDragging) return 0;
+            if (g_appMode == AppMode::Expanded && g_flyStar.active && GetSettingsCopy().aliveReactions) {
+                int lx = static_cast<int>(static_cast<short>(LOWORD(lParam)));
+                int ly = static_cast<int>(static_cast<short>(HIWORD(lParam)));
+                float dx = static_cast<float>(lx) - g_flyStar.curX;
+                float dy = static_cast<float>(ly) - g_flyStar.curY;
+                if ((dx * dx + dy * dy) <= (22.0f * 22.0f)) {
+                    uint64_t now = GetTickCount64();
+                    g_flyStar.active = false;
+                    g_flyStar.nextSpawnTick = now + 120000ULL + (now % 120000ULL);
+                    for (int i = 0; i < 10 && g_particles.size() < 24; i++) {
+                        AliveParticle sp;
+                        sp.kind = AliveParticleKind::Sparkle;
+                        float ang = static_cast<float>(i) * 0.628318f;
+                        sp.x = g_flyStar.curX;
+                        sp.y = g_flyStar.curY;
+                        sp.vx = std::cos(ang) * 44.0f;
+                        sp.vy = std::sin(ang) * 34.0f - 8.0f;
+                        sp.size = 6.0f + static_cast<float>(i % 3) * 1.5f;
+                        sp.maxAge = 0.78f;
+                        sp.color = g_activePack.starColors[i % 3];
+                        g_particles.push_back(sp);
+                    }
+                    g_tamaData.level = std::clamp(g_tamaData.level, 1, 9999);
+                    g_tamaData.xp = std::max(0, g_tamaData.xp) + 3;
+                    g_tamaData.mood = std::clamp(g_tamaData.mood + 6, 0, 100);
+                    g_tamaData.xpNext = std::max(50, 100 + (g_tamaData.level - 1) * 50);
+                    while (g_tamaData.xp >= g_tamaData.xpNext && g_tamaData.level < 9999) {
+                        g_tamaData.xp -= g_tamaData.xpNext;
+                        g_tamaData.level += 1;
+                        g_tamaData.xpNext = std::max(50, 100 + (g_tamaData.level - 1) * 50);
+                    }
+                    g_tamaData.lastUpdateMs = NowEpochMs();
+                    SaveTamagotchi();
+                    g_overridePose = L"done";
+                    g_overridePoseUntil = now + 3200ULL;
+                    g_overrideMsg1 = Tr(L"Caught a shooting star! ★", L"Поймал звёздочку! ★");
+                    g_overrideMsg2 = Tr(L"+3 XP · Make a wish", L"+3 XP · Загадай желание");
+                    g_overrideMsgUntil = now + 3200ULL;
+                    g_wakeUntilTick = now + 15000ULL;
+                    if (g_animTimer && !g_animTimer.IsEnabled()) g_animTimer.Start();
+                    UpdateVisuals();
+                    RaiseOverlayTopmost();
+                    return 0;
+                }
+            }
             if (g_poseAnims.empty()) {
                 ModSettings cfg = GetSettingsCopy();
                 StartPackDownloadAsync(cfg.packsRepoBaseUrl, cfg.packsDownloadPack);
@@ -3707,6 +3927,130 @@ bool StepSwapSparkleAnimation() {
     return true;
 }
 
+void DrawHeartParticle(Gdiplus::Graphics& g, float cx, float cy, float r, Gdiplus::Color col) {
+    Gdiplus::GraphicsPath path;
+    path.AddBezier(cx, cy + r * 0.72f,
+                   cx - r * 1.15f, cy + r * 0.05f,
+                   cx - r * 0.85f, cy - r * 0.95f,
+                   cx, cy - r * 0.30f);
+    path.AddBezier(cx, cy - r * 0.30f,
+                   cx + r * 0.85f, cy - r * 0.95f,
+                   cx + r * 1.15f, cy + r * 0.05f,
+                   cx, cy + r * 0.72f);
+    path.CloseFigure();
+    Gdiplus::SolidBrush br(col);
+    g.FillPath(&br, &path);
+}
+
+void DrawExclaimBadge(Gdiplus::Graphics& g, float cx, float cy, float sz, BYTE alpha) {
+    Gdiplus::SolidBrush glow(Gdiplus::Color(static_cast<BYTE>(alpha / 3), 255, 110, 165));
+    g.FillEllipse(&glow, cx - sz * 0.65f, cy - sz * 0.65f, sz * 1.3f, sz * 1.3f);
+    Gdiplus::SolidBrush fg(Gdiplus::Color(alpha, 255, 95, 145));
+    Gdiplus::Pen outline(Gdiplus::Color(alpha, 255, 255, 255), 1.6f);
+    // Vertical bar of '!'
+    Gdiplus::RectF bar(cx - sz * 0.14f, cy - sz * 0.52f, sz * 0.28f, sz * 0.64f);
+    g.FillRectangle(&fg, bar);
+    g.DrawRectangle(&outline, bar);
+    // Dot of '!'
+    Gdiplus::RectF dot(cx - sz * 0.16f, cy + sz * 0.24f, sz * 0.32f, sz * 0.32f);
+    g.FillEllipse(&fg, dot);
+    g.DrawEllipse(&outline, dot);
+}
+
+bool GetTimeOfDayGreeting(std::wstring& outL1, std::wstring& outL2) {
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    int h = st.wHour;
+    if (h >= 6 && h < 12) {
+        outL1 = Tr(L"Good morning! ★", L"Доброе утро! ★");
+        outL2 = Tr(L"Ready for a fresh day", L"Заряжаемся на новый день");
+        return true;
+    }
+    if (h >= 18 && h < 23) {
+        outL1 = Tr(L"Cozy evening ★", L"Уютный вечер ★");
+        outL2 = Tr(L"How's the day going?", L"Как проходит день?");
+        return true;
+    }
+    if (h >= 23 || h < 6) {
+        outL1 = Tr(L"Night owl mode *yawns*", L"Ночной кодинг *зевает*");
+        outL2 = Tr(L"Isn't it bedtime soon?", L"Может, скоро спать?");
+        return true;
+    }
+    return false;
+}
+
+bool HasActiveAliveOverlayFx() {
+    uint64_t now = GetTickCount64();
+    bool hopping = (g_hopStartTick != 0 && (now - g_hopStartTick) < 340ULL);
+    return !g_particles.empty() || g_flyStar.active || hopping ||
+           std::abs(g_curLeanDeg) > 0.05 || std::abs(g_targetLeanDeg) > 0.05;
+}
+
+bool StepAliveOverlayFx(double scale, int canvasW, int padTop) {
+    uint64_t now = GetTickCount64();
+    float dt = (g_lastFxStepTick == 0)
+        ? 0.016f
+        : std::clamp(static_cast<float>(now - g_lastFxStepTick) / 1000.0f, 0.004f, 0.06f);
+    g_lastFxStepTick = now;
+
+    bool active = false;
+
+    // Step particles
+    for (auto it = g_particles.begin(); it != g_particles.end();) {
+        it->age += dt;
+        if (it->age >= it->maxAge) {
+            it = g_particles.erase(it);
+            continue;
+        }
+        it->x += it->vx * dt * static_cast<float>(scale);
+        it->y += it->vy * dt * static_cast<float>(scale);
+        if (it->kind == AliveParticleKind::Heart) {
+            it->x += std::sin(it->age * 7.5f) * 14.0f * dt * static_cast<float>(scale);
+        } else if (it->kind == AliveParticleKind::Sparkle) {
+            it->vy += 45.0f * dt;
+            it->rot += 210.0f * dt;
+        }
+        active = true;
+        ++it;
+    }
+
+    // Step flying Gemini star
+    if (g_flyStar.active) {
+        float t = static_cast<float>(now - g_flyStar.startTick) / g_flyStar.durationMs;
+        if (t >= 1.0f) {
+            g_flyStar.active = false;
+            g_flyStar.nextSpawnTick = now + 120000ULL + (now % 120000ULL);
+        } else {
+            float x0 = canvasW * 0.08f;
+            float x1 = canvasW * 0.92f;
+            g_flyStar.curX = g_flyStar.leftToRight ? (x0 + (x1 - x0) * t) : (x1 - (x1 - x0) * t);
+            g_flyStar.curY = std::max(10.0f, padTop * 0.56f) +
+                             std::sin(t * 6.28318f) * static_cast<float>(5.0 * scale);
+            active = true;
+        }
+    }
+
+    // Step hop
+    if (g_hopStartTick != 0) {
+        if ((now - g_hopStartTick) < 340ULL) {
+            active = true;
+        } else {
+            g_hopStartTick = 0;
+        }
+    }
+
+    // Smooth cursor lean
+    double leanDiff = g_targetLeanDeg - g_curLeanDeg;
+    if (std::abs(leanDiff) > 0.04) {
+        g_curLeanDeg += leanDiff * 0.22;
+        active = true;
+    } else {
+        g_curLeanDeg = g_targetLeanDeg;
+    }
+
+    return active;
+}
+
 void RenderOverlayPose(const std::wstring& poseKey, double bounceLogicalY) {
     ModSettings cfg = GetSettingsCopy();
     if (!cfg.overflowTaskbar || !g_taskbarWindow || !IsWindow(g_taskbarWindow)) {
@@ -3789,17 +4133,46 @@ void RenderOverlayPose(const std::wstring& poseKey, double bounceLogicalY) {
     RECT tbRect{};
     if (!GetWindowRect(g_taskbarWindow, &tbRect)) return;
 
-    int physW = std::clamp(static_cast<int>(std::round(logicalW * scale)), 1, 2048);
-    int physH = std::clamp(static_cast<int>(std::round(logicalH * scale)), 1, 2048);
-    int physX = tbRect.left + static_cast<int>(std::round((cfg.leftOffset + dxLogical) * scale));
-    int physY = tbRect.bottom - physH + static_cast<int>(std::round((bounceLogicalY + dyLogical) * scale));
+    int petPhysW = std::clamp(static_cast<int>(std::round(logicalW * scale)), 1, 2048);
+    int petPhysH = std::clamp(static_cast<int>(std::round(logicalH * scale)), 1, 2048);
+    g_lastPetPhysW = petPhysW;
+    g_lastPetPhysH = petPhysH;
+
+    bool isPixelPack = (ToLowerW(g_activePack.id).find(L"pixel") != std::wstring::npos);
+    int padSide = (cfg.aliveReactions && !g_isDragging) ? static_cast<int>(std::round(14.0 * scale)) : 0;
+    int padTop = (cfg.aliveReactions && !g_isDragging) ? static_cast<int>(std::round(26.0 * scale)) : 0;
+
+    int rawAnchorX = tbRect.left + static_cast<int>(std::round((cfg.leftOffset + dxLogical) * scale));
+    int actualPadL = std::min(padSide, std::max(0, rawAnchorX - static_cast<int>(tbRect.left)));
+    g_overlayPadLeft = actualPadL;
+    g_overlayPadTop = padTop;
+
+    int canvasW = std::clamp(petPhysW + actualPadL + padSide, 1, 2048);
+    int canvasH = std::clamp(petPhysH + padTop, 1, 2048);
+
+    double hopLogicalY = 0.0;
+    if (g_hopStartTick != 0) {
+        uint64_t elapsed = GetTickCount64() - g_hopStartTick;
+        if (elapsed < 340ULL) {
+            double ht = static_cast<double>(elapsed) / 340.0;
+            hopLogicalY = -std::sin(ht * 3.14159265) * 9.0;
+        } else {
+            g_hopStartTick = 0;
+        }
+    }
+
+    int physX = rawAnchorX - actualPadL;
+    int physY = tbRect.bottom - canvasH + static_cast<int>(std::round((bounceLogicalY + dyLogical + hopLogicalY) * scale));
 
     EnsureOverlayWindow();
     if (!g_overlayWnd) return;
     SetOverlayClickThrough(false);
 
+    bool fxActive = cfg.aliveReactions && (!g_particles.empty() || g_flyStar.active);
+    bool leanChanged = !isPixelPack && (std::abs(g_curLeanDeg - g_lastRenderedLeanDeg) > 0.06);
     bool needRedraw = (poseKey != g_lastOverlayPose) || (frameIdx != g_lastOverlayFrameIdx) ||
-                      (physW != g_lastOverlayW) || (physH != g_lastOverlayH);
+                      (canvasW != g_lastOverlayW) || (canvasH != g_lastOverlayH) ||
+                      fxActive || leanChanged;
     bool needMove = needRedraw || (physX != g_lastOverlayX) || (physY != g_lastOverlayY) || !IsWindowVisible(g_overlayWnd);
 
     if (needRedraw) {
@@ -3807,8 +4180,8 @@ void RenderOverlayPose(const std::wstring& poseKey, double bounceLogicalY) {
         HDC memDC = CreateCompatibleDC(screenDC);
         BITMAPINFO bmi{};
         bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-        bmi.bmiHeader.biWidth = physW;
-        bmi.bmiHeader.biHeight = -physH;
+        bmi.bmiHeader.biWidth = canvasW;
+        bmi.bmiHeader.biHeight = -canvasH;
         bmi.bmiHeader.biPlanes = 1;
         bmi.bmiHeader.biBitCount = 32;
         bmi.bmiHeader.biCompression = BI_RGB;
@@ -3817,24 +4190,74 @@ void RenderOverlayPose(const std::wstring& poseKey, double bounceLogicalY) {
         HBITMAP hBmp = CreateDIBSection(memDC, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
         if (hBmp && bits) {
             HGDIOBJ oldObj = SelectObject(memDC, hBmp);
-            memset(bits, 0, static_cast<size_t>(physW) * static_cast<size_t>(physH) * 4);
+            memset(bits, 0, static_cast<size_t>(canvasW) * static_cast<size_t>(canvasH) * 4);
             {
                 // Render directly into PixelFormat32bppPARGB backed by the DIBSection so GDI+ writes
                 // exact single-premultiplied ARGB for UpdateLayeredWindow (fixes dark semi-transparent halos!)
-                Gdiplus::Bitmap targetBmp(physW, physH, physW * 4, PixelFormat32bppPARGB, static_cast<BYTE*>(bits));
+                Gdiplus::Bitmap targetBmp(canvasW, canvasH, canvasW * 4, PixelFormat32bppPARGB, static_cast<BYTE*>(bits));
                 Gdiplus::Graphics g(&targetBmp);
                 g.SetCompositingMode(Gdiplus::CompositingModeSourceOver);
                 g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
                 g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
                 g.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
-                g.DrawImage(srcBmp, Gdiplus::Rect(0, 0, physW, physH));
+
+                float leanDeg = (!isPixelPack && cfg.aliveReactions) ? static_cast<float>(g_curLeanDeg) : 0.0f;
+                if (std::abs(leanDeg) > 0.04f) {
+                    Gdiplus::GraphicsState st = g.Save();
+                    float pivX = static_cast<float>(actualPadL) + petPhysW * 0.5f;
+                    float pivY = static_cast<float>(padTop + petPhysH);
+                    g.TranslateTransform(pivX, pivY);
+                    g.RotateTransform(leanDeg);
+                    g.TranslateTransform(-pivX, -pivY);
+                    g.DrawImage(srcBmp, Gdiplus::Rect(actualPadL, padTop, petPhysW, petPhysH));
+                    g.Restore(st);
+                } else {
+                    g.DrawImage(srcBmp, Gdiplus::Rect(actualPadL, padTop, petPhysW, petPhysH));
+                }
+                g_lastRenderedLeanDeg = leanDeg;
             }
-            if (ToLowerW(g_activePack.id).find(L"pixel") == std::wstring::npos) {
-                SoftenPargbSilhouetteEdges(static_cast<BYTE*>(bits), physW, physH);
+            if (!isPixelPack) {
+                SoftenPargbSilhouetteEdges(static_cast<BYTE*>(bits), canvasW, canvasH);
+            }
+            if (cfg.aliveReactions && (!g_particles.empty() || g_flyStar.active)) {
+                Gdiplus::Bitmap fxBmp(canvasW, canvasH, canvasW * 4, PixelFormat32bppPARGB, static_cast<BYTE*>(bits));
+                Gdiplus::Graphics fg(&fxBmp);
+                fg.SetCompositingMode(Gdiplus::CompositingModeSourceOver);
+                fg.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+
+                if (g_flyStar.active) {
+                    uint64_t now = GetTickCount64();
+                    float t = std::clamp(static_cast<float>(now - g_flyStar.startTick) / g_flyStar.durationMs, 0.0f, 1.0f);
+                    float edgeFade = std::min(1.0f, std::min(t * 7.0f, (1.0f - t) * 7.0f));
+                    BYTE a = static_cast<BYTE>(std::clamp(edgeFade * 245.0f, 0.0f, 255.0f));
+                    float sr = static_cast<float>(9.5 * scale);
+                    // Soft glow halo behind flying star
+                    Gdiplus::SolidBrush halo(Gdiplus::Color(static_cast<BYTE>(a / 3), 140, 175, 255));
+                    fg.FillEllipse(&halo, g_flyStar.curX - sr * 1.15f, g_flyStar.curY - sr * 1.15f, sr * 2.3f, sr * 2.3f);
+                    DrawSparkleParticle(fg, g_flyStar.curX, g_flyStar.curY, sr, t * 240.0f,
+                                        Gdiplus::Color(a, 175, 205, 255));
+                    DrawSparkleParticle(fg, g_flyStar.curX, g_flyStar.curY, sr * 0.52f, t * 240.0f,
+                                        Gdiplus::Color(a, 255, 255, 255));
+                }
+
+                for (const auto& p : g_particles) {
+                    float t = std::clamp(p.age / std::max(0.05f, p.maxAge), 0.0f, 1.0f);
+                    float fade = (t < 0.15f) ? (t / 0.15f) : (1.0f - (t - 0.15f) / 0.85f);
+                    BYTE a = static_cast<BYTE>(std::clamp(fade * 245.0f, 0.0f, 255.0f));
+                    float sz = p.size * static_cast<float>(scale) * (0.85f + 0.25f * std::sin(t * 3.14159f));
+                    Gdiplus::Color col(a, p.color.GetR(), p.color.GetG(), p.color.GetB());
+                    if (p.kind == AliveParticleKind::Heart) {
+                        DrawHeartParticle(fg, p.x, p.y, sz, col);
+                    } else if (p.kind == AliveParticleKind::Sparkle) {
+                        DrawSparkleParticle(fg, p.x, p.y, sz, p.rot, col);
+                    } else {
+                        DrawExclaimBadge(fg, p.x, p.y, sz, a);
+                    }
+                }
             }
 
             POINT ptDst{physX, physY};
-            SIZE sz{physW, physH};
+            SIZE sz{canvasW, canvasH};
             POINT ptSrc{0, 0};
             BLENDFUNCTION bf{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
             UpdateLayeredWindow(g_overlayWnd, screenDC, &ptDst, &sz, memDC, &ptSrc, 0, &bf, ULW_ALPHA);
@@ -3843,15 +4266,15 @@ void RenderOverlayPose(const std::wstring& poseKey, double bounceLogicalY) {
             DeleteObject(hBmp);
             g_lastOverlayPose = poseKey;
             g_lastOverlayFrameIdx = frameIdx;
-            g_lastOverlayW = physW;
-            g_lastOverlayH = physH;
+            g_lastOverlayW = canvasW;
+            g_lastOverlayH = canvasH;
             g_lastOverlayX = physX;
             g_lastOverlayY = physY;
         }
         DeleteDC(memDC);
         ReleaseDC(nullptr, screenDC);
     } else if (needMove) {
-        SetWindowPos(g_overlayWnd, HWND_TOPMOST, physX, physY, physW, physH,
+        SetWindowPos(g_overlayWnd, HWND_TOPMOST, physX, physY, canvasW, canvasH,
                      SWP_NOACTIVATE | SWP_SHOWWINDOW);
         g_lastOverlayX = physX;
         g_lastOverlayY = physY;
@@ -4418,6 +4841,62 @@ void UpdateVisuals() {
     if (g_petBounce) {
         g_petBounce.Y(dy);
     }
+    // Alive reactions: subtle cursor lean + periodic flying Gemini star + time-of-day welcome
+    if (cfg.aliveReactions && g_appMode == AppMode::Expanded && !g_isDragging) {
+        // 1) Cursor proximity lean (non-pixel packs only)
+        bool isPixelPack = (ToLowerW(g_activePack.id).find(L"pixel") != std::wstring::npos);
+        if (!isPixelPack && g_overlayWnd && IsWindowVisible(g_overlayWnd)) {
+            RECT ovR{};
+            POINT curPt{};
+            if (GetWindowRect(g_overlayWnd, &ovR) && GetCursorPos(&curPt)) {
+                UINT dpi = g_taskbarWindow ? GetDpiForWindow(g_taskbarWindow) : 96;
+                if (dpi < 96) dpi = 96;
+                double sc = static_cast<double>(dpi) / 96.0;
+                double cx = (ovR.left + g_overlayPadLeft) + std::max(24, g_lastPetPhysW) * 0.5;
+                double cy = ovR.bottom - std::max(24, g_lastPetPhysH) * 0.5;
+                if (std::abs(curPt.x - cx) <= 150.0 * sc &&
+                    curPt.y >= (cy - 140.0 * sc) && curPt.y <= (ovR.bottom + 12.0 * sc)) {
+                    g_targetLeanDeg = std::clamp((curPt.x - cx) / (54.0 * sc), -2.6, 2.6);
+                } else {
+                    g_targetLeanDeg = 0.0;
+                }
+            }
+        } else {
+            g_targetLeanDeg = 0.0;
+        }
+        if (std::abs(g_targetLeanDeg - g_curLeanDeg) > 0.08 && g_animTimer && !g_animTimer.IsEnabled()) {
+            g_animTimer.Start();
+        }
+
+        // 2) Random flying Gemini star every 2-4 minutes when idle
+        if (!isWorking && !g_flyStar.active && !g_poseAnims.empty()) {
+            if (g_flyStar.nextSpawnTick == 0) {
+                g_flyStar.nextSpawnTick = nowTick + 45000ULL + (nowTick % 60000ULL);
+            } else if (nowTick >= g_flyStar.nextSpawnTick) {
+                g_flyStar.active = true;
+                g_flyStar.startTick = nowTick;
+                g_flyStar.durationMs = 4200.0f;
+                g_flyStar.leftToRight = ((nowTick / 13ULL) % 2ULL) == 0ULL;
+                if (g_animTimer && !g_animTimer.IsEnabled()) g_animTimer.Start();
+            }
+        }
+
+        // 3) Subtle time-of-day greeting once on startup (and every ~3h when idle)
+        if (!isWorking && g_overrideMsgUntil < nowTick &&
+            (g_lastTodGreetTick == 0 || (nowTick - g_lastTodGreetTick) > 10800000ULL)) {
+            std::wstring tl1, tl2;
+            if (GetTimeOfDayGreeting(tl1, tl2)) {
+                g_lastTodGreetTick = nowTick;
+                g_overrideMsg1 = tl1;
+                g_overrideMsg2 = tl2;
+                g_overrideMsgUntil = nowTick + 4500ULL;
+            }
+        }
+    } else {
+        g_targetLeanDeg = 0.0;
+        g_curLeanDeg = 0.0;
+    }
+
     if (!g_swapAnimActive) {
         RenderOverlayPose(effectivePose, dy);
     }
@@ -4690,6 +5169,11 @@ void RemoveWidgetOnUiThread(bool keepOverlay = false) {
     g_shortcutsMode = false;
     g_shortcutsLeaveTick = 0;
     g_shortcutsSignature.clear();
+    g_particles.clear();
+    g_flyStar.active = false;
+    g_curLeanDeg = 0.0;
+    g_targetLeanDeg = 0.0;
+    g_hopStartTick = 0;
     g_btnPet = nullptr;
     g_btnFeed = nullptr;
     g_btnPetText = nullptr;
@@ -5152,6 +5636,16 @@ bool InjectWidgetOnUiThread(FrameworkElement taskbarFrame, bool keepOverlay = fa
             }
 
             bool stillMoving = false;
+            bool needFxRedraw = false;
+            if (GetSettingsCopy().aliveReactions && HasActiveAliveOverlayFx()) {
+                UINT dpi = g_taskbarWindow ? GetDpiForWindow(g_taskbarWindow) : 96;
+                if (dpi < 96) dpi = 96;
+                double sc = static_cast<double>(dpi) / 96.0;
+                if (StepAliveOverlayFx(sc, std::max(64, g_lastOverlayW), g_overlayPadTop)) {
+                    stillMoving = true;
+                    needFxRedraw = true;
+                }
+            }
             if (g_swapAnimActive) {
                 if (StepSwapSparkleAnimation()) {
                     stillMoving = true;
@@ -5167,8 +5661,12 @@ bool InjectWidgetOnUiThread(FrameworkElement taskbarFrame, bool keepOverlay = fa
                         uint32_t delay = (g_curFrameIdx < curAnim->delaysMs.size()) ? curAnim->delaysMs[g_curFrameIdx] : 100U;
                         g_nextFrameTick = nowTick + delay;
                         RenderOverlayPose(g_currentPoseKey, g_lastOverlayBounce);
+                        needFxRedraw = false;
                     }
                 }
+            }
+            if (needFxRedraw && !g_swapAnimActive) {
+                RenderOverlayPose(g_currentPoseKey, g_lastOverlayBounce);
             }
 
             double diffB = g_targetBubbleWidth - g_currentBubbleWidth;
