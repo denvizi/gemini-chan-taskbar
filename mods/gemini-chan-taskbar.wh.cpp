@@ -2,7 +2,7 @@
 // @id              gemini-chan-taskbar
 // @name            Gemini-chan Taskbar Pet
 // @description     Animated anime neko companion on the Windows 11 taskbar with Tamagotchi interactions, downloadable character packs, and optional Antigravity AI status & quota.
-// @version         1.6.10
+// @version         1.6.11
 // @author          denvizi
 // @github          https://github.com/denvizi
 // @homepage        https://github.com/denvizi/gemini-chan-taskbar
@@ -1337,6 +1337,173 @@ std::unique_ptr<Gdiplus::Bitmap> LoadStandaloneBitmapFromMemory(const std::wstri
     return owned;
 }
 
+// Upgrades 1-bit binary GIF transparency to smooth 8-bit antialiased edges with RGB color bleeding
+// (eliminates both 1-bit staircases and dark bicubic halos at load time with zero per-frame cost).
+void AntiAliasGifFrameEdges(Gdiplus::Bitmap* bmp) {
+    if (!bmp) return;
+    int w = static_cast<int>(bmp->GetWidth());
+    int h = static_cast<int>(bmp->GetHeight());
+    if (w < 3 || h < 3) return;
+
+    Gdiplus::Rect rc(0, 0, w, h);
+    Gdiplus::BitmapData bd{};
+    if (bmp->LockBits(&rc, Gdiplus::ImageLockModeRead | Gdiplus::ImageLockModeWrite,
+                      PixelFormat32bppARGB, &bd) != Gdiplus::Ok) {
+        return;
+    }
+
+    auto* scan0 = static_cast<BYTE*>(bd.Scan0);
+    int stride = bd.Stride;
+
+    // 1) Bleed opaque edge RGB 2px outward into transparent pixels so bicubic downscaling never pulls black
+    std::vector<uint8_t> hasColor(static_cast<size_t>(w) * h, 0);
+    for (int y = 0; y < h; y++) {
+        BYTE* row = scan0 + y * stride;
+        for (int x = 0; x < w; x++) {
+            if (row[x * 4 + 3] > 0) hasColor[static_cast<size_t>(y) * w + x] = 1;
+        }
+    }
+    for (int pass = 0; pass < 2; pass++) {
+        std::vector<uint8_t> nextHas = hasColor;
+        std::vector<BYTE> rgbOut(static_cast<size_t>(w) * h * 3, 0);
+        for (int y = 0; y < h; y++) {
+            for (int x = 0; x < w; x++) {
+                size_t idx = static_cast<size_t>(y) * w + x;
+                if (hasColor[idx]) continue;
+                int sb = 0, sg = 0, sr = 0, cnt = 0;
+                for (int dy = -1; dy <= 1; dy++) {
+                    int ny = y + dy;
+                    if (ny < 0 || ny >= h) continue;
+                    BYTE* nrow = scan0 + ny * stride;
+                    for (int dx = -1; dx <= 1; dx++) {
+                        int nx = x + dx;
+                        if (nx < 0 || nx >= w) continue;
+                        if (hasColor[static_cast<size_t>(ny) * w + nx]) {
+                            sb += nrow[nx * 4 + 0];
+                            sg += nrow[nx * 4 + 1];
+                            sr += nrow[nx * 4 + 2];
+                            cnt++;
+                        }
+                    }
+                }
+                if (cnt > 0) {
+                    rgbOut[idx * 3 + 0] = static_cast<BYTE>(sb / cnt);
+                    rgbOut[idx * 3 + 1] = static_cast<BYTE>(sg / cnt);
+                    rgbOut[idx * 3 + 2] = static_cast<BYTE>(sr / cnt);
+                    nextHas[idx] = 1;
+                }
+            }
+        }
+        for (int y = 0; y < h; y++) {
+            BYTE* row = scan0 + y * stride;
+            for (int x = 0; x < w; x++) {
+                size_t idx = static_cast<size_t>(y) * w + x;
+                if (!hasColor[idx] && nextHas[idx]) {
+                    row[x * 4 + 0] = rgbOut[idx * 3 + 0];
+                    row[x * 4 + 1] = rgbOut[idx * 3 + 1];
+                    row[x * 4 + 2] = rgbOut[idx * 3 + 2];
+                }
+            }
+        }
+        hasColor.swap(nextHas);
+    }
+
+    // 2) Two passes of 3x3 Gaussian alpha smoothing strictly on silhouette boundary pixels
+    std::vector<uint8_t> a0(static_cast<size_t>(w) * h, 0);
+    std::vector<uint8_t> a1(static_cast<size_t>(w) * h, 0);
+    for (int y = 0; y < h; y++) {
+        BYTE* row = scan0 + y * stride;
+        for (int x = 0; x < w; x++) {
+            a0[static_cast<size_t>(y) * w + x] = row[x * 4 + 3];
+        }
+    }
+    static constexpr int kKern[3][3] = {{1, 2, 1}, {2, 4, 2}, {1, 2, 1}};
+    for (int pass = 0; pass < 2; pass++) {
+        for (int y = 0; y < h; y++) {
+            for (int x = 0; x < w; x++) {
+                uint8_t minA = 255, maxA = 0;
+                int sum = 0, wsum = 0;
+                for (int dy = -1; dy <= 1; dy++) {
+                    int ny = std::clamp(y + dy, 0, h - 1);
+                    for (int dx = -1; dx <= 1; dx++) {
+                        int nx = std::clamp(x + dx, 0, w - 1);
+                        uint8_t av = a0[static_cast<size_t>(ny) * w + nx];
+                        if (av < minA) minA = av;
+                        if (av > maxA) maxA = av;
+                        int kw = kKern[dy + 1][dx + 1];
+                        sum += av * kw;
+                        wsum += kw;
+                    }
+                }
+                size_t idx = static_cast<size_t>(y) * w + x;
+                if (minA == 255) {
+                    a1[idx] = 255;
+                } else if (maxA == 0) {
+                    a1[idx] = 0;
+                } else {
+                    a1[idx] = static_cast<uint8_t>((sum + wsum / 2) / wsum);
+                }
+            }
+        }
+        a0.swap(a1);
+    }
+
+    for (int y = 0; y < h; y++) {
+        BYTE* row = scan0 + y * stride;
+        for (int x = 0; x < w; x++) {
+            row[x * 4 + 3] = a0[static_cast<size_t>(y) * w + x];
+        }
+    }
+    bmp->UnlockBits(&bd);
+}
+
+// Gentle premultiplied-ARGB silhouette-only edge AA on final rendered overlay buffer
+// (skipped for pixel-art packs so crisp pixel edges stay untouched).
+void SoftenPargbSilhouetteEdges(BYTE* bits, int w, int h) {
+    if (!bits || w < 3 || h < 3) return;
+    size_t nBytes = static_cast<size_t>(w) * static_cast<size_t>(h) * 4;
+    std::vector<BYTE> src(bits, bits + nBytes);
+    static constexpr int kKern[3][3] = {{1, 2, 1}, {2, 4, 2}, {1, 2, 1}};
+    for (int y = 1; y < h - 1; y++) {
+        for (int x = 1; x < w - 1; x++) {
+            uint8_t minA = 255, maxA = 0;
+            for (int dy = -1; dy <= 1; dy++) {
+                const BYTE* r = src.data() + static_cast<size_t>(y + dy) * w * 4;
+                for (int dx = -1; dx <= 1; dx++) {
+                    uint8_t a = r[(x + dx) * 4 + 3];
+                    if (a < minA) minA = a;
+                    if (a > maxA) maxA = a;
+                }
+            }
+            if (minA == 255 || maxA == 0) continue;
+
+            int sb = 0, sg = 0, sr = 0, sa = 0;
+            for (int dy = -1; dy <= 1; dy++) {
+                const BYTE* r = src.data() + static_cast<size_t>(y + dy) * w * 4;
+                for (int dx = -1; dx <= 1; dx++) {
+                    int kw = kKern[dy + 1][dx + 1];
+                    const BYTE* p = r + (x + dx) * 4;
+                    sb += p[0] * kw;
+                    sg += p[1] * kw;
+                    sr += p[2] * kw;
+                    sa += p[3] * kw;
+                }
+            }
+            BYTE* dst = bits + (static_cast<size_t>(y) * w + x) * 4;
+            const BYTE* orig = src.data() + (static_cast<size_t>(y) * w + x) * 4;
+            // 35% Gaussian silhouette blend in exact premultiplied ARGB space
+            int ab = (sb + 8) >> 4;
+            int ag = (sg + 8) >> 4;
+            int ar = (sr + 8) >> 4;
+            int aa = (sa + 8) >> 4;
+            dst[0] = static_cast<BYTE>((orig[0] * 13 + ab * 7 + 10) / 20);
+            dst[1] = static_cast<BYTE>((orig[1] * 13 + ag * 7 + 10) / 20);
+            dst[2] = static_cast<BYTE>((orig[2] * 13 + ar * 7 + 10) / 20);
+            dst[3] = static_cast<BYTE>((orig[3] * 13 + aa * 7 + 10) / 20);
+        }
+    }
+}
+
 // Loads multi-frame animated GIF into independent ARGB frames with native per-frame delays
 bool LoadGifPoseAnim(const std::wstring& gifPath, PoseAnim& outAnim, int fallbackFps) {
     if (!g_gdiplusToken) return false;
@@ -1391,6 +1558,7 @@ bool LoadGifPoseAnim(const std::wstring& gifPath, PoseAnim& outAnim, int fallbac
         gif->SelectActiveFrame(&timeGuid, i);
         auto frame = CloneBitmapRegion(gif.get(), 0, 0, imgW, imgH);
         if (frame) {
+            AntiAliasGifFrameEdges(frame.get());
             outAnim.frames.push_back(std::move(frame));
             outAnim.delaysMs.push_back(delays[i]);
         }
@@ -3480,6 +3648,9 @@ void RenderOverlayPose(const std::wstring& poseKey, double bounceLogicalY) {
                 g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
                 g.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
                 g.DrawImage(srcBmp, Gdiplus::Rect(0, 0, physW, physH));
+            }
+            if (ToLowerW(g_activePack.id).find(L"pixel") == std::wstring::npos) {
+                SoftenPargbSilhouetteEdges(static_cast<BYTE*>(bits), physW, physH);
             }
 
             POINT ptDst{physX, physY};
