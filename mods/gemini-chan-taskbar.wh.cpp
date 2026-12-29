@@ -2,7 +2,7 @@
 // @id              gemini-chan-taskbar
 // @name            Gemini-chan Taskbar Pet
 // @description     Animated anime neko companion on the Windows 11 taskbar with Tamagotchi interactions, downloadable character packs, and optional Antigravity AI status & quota.
-// @version         1.7.4
+// @version         1.7.5
 // @author          denvizi
 // @github          https://github.com/denvizi
 // @homepage        https://github.com/denvizi/gemini-chan-taskbar
@@ -170,6 +170,7 @@ A native XAML + layered GDI+ animated companion sitting on the empty left side o
     - error: error
     - petting: petting
     - eating: eating
+    - startled: startled
   - showDebugBubble: false
     $name: Debug info in speech bubble
     $name:ru: Отладочное инфо в облачке
@@ -2392,7 +2393,7 @@ void LoadActivePackAssets(const PackMeta& pack) {
     std::vector<std::wstring> poseNames = {
         L"idle_peek", L"idle_lie", L"idle_sit", L"sleeping",
         L"thinking", L"coding", L"background", L"done",
-        L"error", L"petting", L"eating"
+        L"error", L"petting", L"eating", L"startled"
     };
     for (const auto& ip : pack.idlePoses) {
         if (std::find(poseNames.begin(), poseNames.end(), ip) == poseNames.end()) {
@@ -3970,6 +3971,8 @@ bool PollAliveCursorGestures(double scale) {
                 L"Эй, не пугай так!", L"Ой, щекотно же!", L"Ого, что случилось?!"
             };
             uint32_t idx = (g_shakePhraseIdx++) % 3U;
+            g_overridePose = FindPoseAnim(L"startled") ? L"startled" : L"error";
+            g_overridePoseUntil = now + 1100ULL;
             g_overrideMsg1 = Tr(kEnShake[idx], kRuShake[idx]);
             g_overrideMsg2 = Tr(L"My ears are sensitive~", L"У меня чувствительные ушки~");
             g_overrideMsgUntil = now + 2400ULL;

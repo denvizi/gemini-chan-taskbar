@@ -17,6 +17,7 @@
         "idle_sit.gif",
         "petting.gif",
         "sleeping.gif",
+        "startled.png",
         "thinking.gif"
       ]
     },
@@ -36,6 +37,7 @@
         "idle_sit_sheet_24f_10fps.png",
         "petting_sheet_24f_12fps.png",
         "sleeping_sheet_32f_10fps.png",
+        "startled.png",
         "thinking_sheet_24f_12fps.png"
       ]
     },
@@ -55,6 +57,7 @@
         "idle_sit_sheet_16f_8fps.png",
         "petting_sheet_16f_8fps.png",
         "sleeping_sheet_24f_8fps.png",
+        "startled.png",
         "thinking_sheet_16f_8fps.png"
       ]
     },
@@ -74,6 +77,7 @@
         "idle_sit.png",
         "petting.png",
         "sleeping.png",
+        "startled.png",
         "thinking.png"
       ]
     }
