@@ -2,7 +2,7 @@
 // @id              gemini-chan-taskbar
 // @name            Gemini-chan Taskbar Pet
 // @description     Animated anime neko companion on the Windows 11 taskbar with Tamagotchi interactions, downloadable character packs, and optional Antigravity AI status & quota.
-// @version         1.7.0
+// @version         1.7.1
 // @author          denvizi
 // @github          https://github.com/denvizi
 // @homepage        https://github.com/denvizi/gemini-chan-taskbar
@@ -86,6 +86,14 @@ A native XAML + layered GDI+ animated companion sitting on the empty left side o
   $name:ru: Скрывать при заполнении панели задач
   $description: Automatically hides the character and speech bubble whenever taskbar buttons overlap its area.
   $description:ru: Автоматически полностью скрывает питомца и облачко, когда кнопки на панели задач доходят до него.
+- shortcutsTrigger: ctrl_hover
+  $name: Quick shortcuts trigger
+  $name:ru: Открытие панели ярлыков
+  $description: How to open the quick shortcuts bar in the speech bubble. Choosing Right-click disables cycling idle poses on right-click.
+  $description:ru: Способ открытия панели ярлыков в облачке. Выбор ПКМ отключит смену idle-состояния по правому нажатию на облачко.
+  $options:
+  - ctrl_hover: Ctrl + hover
+  - right_click: Right-click on bubble
 - uiLanguage: auto
   $name: Interface language
   $name:ru: Язык интерфейса
@@ -247,6 +255,7 @@ struct ModSettings {
     bool darkBubble = false;
     bool collapseWhenClosed = true;
     bool hideOnTaskbarOverlap = true;
+    std::wstring shortcutsTrigger = L"ctrl_hover";
     std::wstring uiLanguage = L"auto";
     std::wstring characterPack = L"auto";
     std::wstring packsRepoBaseUrl = L"https://raw.githubusercontent.com/denvizi/gemini-chan-taskbar/main";
@@ -715,6 +724,11 @@ void LoadSettings() {
     s.darkBubble = Wh_GetIntSetting(L"darkBubble") != 0;
     s.collapseWhenClosed = Wh_GetIntSetting(L"collapseWhenClosed") != 0;
     s.hideOnTaskbarOverlap = Wh_GetIntSetting(L"hideOnTaskbarOverlap") != 0;
+    if (PCWSTR st = Wh_GetStringSetting(L"shortcutsTrigger")) {
+        s.shortcutsTrigger = st;
+        Wh_FreeStringSetting(st);
+    }
+    if (s.shortcutsTrigger.empty()) s.shortcutsTrigger = L"ctrl_hover";
     if (PCWSTR lang = Wh_GetStringSetting(L"uiLanguage")) {
         s.uiLanguage = lang;
         Wh_FreeStringSetting(lang);
@@ -4408,10 +4422,11 @@ void UpdateVisuals() {
         RenderOverlayPose(effectivePose, dy);
     }
 
-    // Hover state machine: Ctrl + hover opens quick shortcuts bar; plain hover on pet opens Tamagotchi actions
+    // Hover state machine: Ctrl + hover (when configured) opens quick shortcuts bar; plain hover on pet opens Tamagotchi actions
     bool ctrlDown = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+    bool useCtrlShortcuts = (cfg.shortcutsTrigger != L"right_click");
     bool anyHov = petHov || g_bubbleHovered;
-    if (anyHov && ctrlDown) {
+    if (useCtrlShortcuts && anyHov && ctrlDown) {
         g_shortcutsMode = true;
         g_shortcutsLeaveTick = 0;
         g_actionsMode = false;
@@ -4982,10 +4997,22 @@ bool InjectWidgetOnUiThread(FrameworkElement taskbarFrame, bool keepOverlay = fa
                 BeginOverlayDrag();
                 return;
             }
+            bool rightClick = pt && pt.Properties().IsRightButtonPressed();
             if (g_poseAnims.empty()) {
                 e.Handled(true);
                 ModSettings cfg = GetSettingsCopy();
                 StartPackDownloadAsync(cfg.packsRepoBaseUrl, cfg.packsDownloadPack);
+                UpdateVisuals();
+                return;
+            }
+            if (rightClick && GetSettingsCopy().shortcutsTrigger == L"right_click") {
+                e.Handled(true);
+                g_shortcutsMode = !g_shortcutsMode;
+                g_shortcutsLeaveTick = 0;
+                if (g_shortcutsMode) {
+                    g_actionsMode = false;
+                    g_actionsLeaveTick = 0;
+                }
                 UpdateVisuals();
                 return;
             }
@@ -5009,6 +5036,18 @@ bool InjectWidgetOnUiThread(FrameworkElement taskbarFrame, bool keepOverlay = fa
     g_btnPetPressToken = btnPet.PointerPressed([](auto const&, PointerRoutedEventArgs const& e) {
         try {
             e.Handled(true);
+            auto pt = e.GetCurrentPoint(g_btnPet);
+            bool rightClick = pt && pt.Properties().IsRightButtonPressed();
+            if (rightClick) {
+                if (GetSettingsCopy().shortcutsTrigger == L"right_click") {
+                    g_shortcutsMode = true;
+                    g_shortcutsLeaveTick = 0;
+                    g_actionsMode = false;
+                    g_actionsLeaveTick = 0;
+                    UpdateVisuals();
+                }
+                return;
+            }
             ApplyTamagotchiAction(false);
             UpdateVisuals();
             RaiseOverlayTopmost();
@@ -5024,6 +5063,18 @@ bool InjectWidgetOnUiThread(FrameworkElement taskbarFrame, bool keepOverlay = fa
     g_btnFeedPressToken = btnFeed.PointerPressed([](auto const&, PointerRoutedEventArgs const& e) {
         try {
             e.Handled(true);
+            auto pt = e.GetCurrentPoint(g_btnFeed);
+            bool rightClick = pt && pt.Properties().IsRightButtonPressed();
+            if (rightClick) {
+                if (GetSettingsCopy().shortcutsTrigger == L"right_click") {
+                    g_shortcutsMode = true;
+                    g_shortcutsLeaveTick = 0;
+                    g_actionsMode = false;
+                    g_actionsLeaveTick = 0;
+                    UpdateVisuals();
+                }
+                return;
+            }
             ApplyTamagotchiAction(true);
             UpdateVisuals();
             RaiseOverlayTopmost();
