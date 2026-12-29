@@ -2,7 +2,7 @@
 // @id              gemini-chan-taskbar
 // @name            Gemini-chan Taskbar Pet
 // @description     Animated anime neko companion on the Windows 11 taskbar with Tamagotchi interactions, downloadable character packs, and optional Antigravity AI status & quota.
-// @version         1.6.12
+// @version         1.6.13
 // @author          denvizi
 // @github          https://github.com/denvizi
 // @homepage        https://github.com/denvizi/gemini-chan-taskbar
@@ -347,6 +347,16 @@ ModSettings g_settings;
 
 std::atomic<bool> g_unloading{false};
 std::atomic<bool> g_attachThreadRunning{false};
+std::mutex g_threadsMutex;
+[[clang::no_destroy]] std::thread g_dlThread;
+[[clang::no_destroy]] std::thread g_attachThread;
+std::mutex g_httpMutex;
+HINTERNET g_activeHttpSession = nullptr;
+HINTERNET g_activeHttpConnect = nullptr;
+HINTERNET g_activeHttpRequest = nullptr;
+HMODULE g_loadedTaskbarDll = nullptr;
+constexpr UINT WM_APP_REATTACH = WM_APP + 101;
+constexpr UINT WM_APP_DRAG_REATTACH = WM_APP + 102;
 
 std::wstring g_storageDir;
 std::wstring g_storagePacksDir;
@@ -369,7 +379,7 @@ std::wstring g_dlToast2;
 bool g_prevDownloadNowSetting = false;
 
 // UI thread owned objects
-HWND g_taskbarWindow = nullptr;
+std::atomic<HWND> g_taskbarWindow{nullptr};
 [[clang::no_destroy]] Grid g_rootGrid{nullptr};
 [[clang::no_destroy]] Grid g_host{nullptr};
 [[clang::no_destroy]] Border g_petBox{nullptr};
@@ -669,8 +679,11 @@ void LoadSettings() {
             SavePlacementJson(whLeft, whMon, whLeft, whMon);
         }
     }
-    g_lastWhLeftSetting = whLeft;
-    g_lastWhMonSetting = whMon;
+    {
+        std::lock_guard lock(g_settingsMutex);
+        g_lastWhLeftSetting = whLeft;
+        g_lastWhMonSetting = whMon;
+    }
 
     int bw = Wh_GetIntSetting(L"bubbleWidth");
     s.bubbleWidth = std::clamp(bw > 0 ? bw : 340, 160, 560);
@@ -771,20 +784,22 @@ bool WriteFileAtomic(const std::wstring& path, const std::string& content) {
     if (slash != std::wstring::npos && slash > 2) {
         EnsureDirectoryRecursive(path.substr(0, slash));
     }
-    std::wstring tmp = path + L".wh.tmp";
+    std::wstring tmp = path + L"." + std::to_wstring(GetCurrentThreadId()) + L"." +
+                       std::to_wstring(GetTickCount64()) + L".wh.tmp";
     HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr,
                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
     DWORD written = 0;
     BOOL ok = WriteFile(h, content.data(), static_cast<DWORD>(content.size()), &written, nullptr);
     CloseHandle(h);
-    if (!ok) {
+    if (!ok || written != static_cast<DWORD>(content.size())) {
         DeleteFileW(tmp.c_str());
         return false;
     }
     if (!MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-        CopyFileW(tmp.c_str(), path.c_str(), FALSE);
+        BOOL copied = CopyFileW(tmp.c_str(), path.c_str(), FALSE);
         DeleteFileW(tmp.c_str());
+        return copied != FALSE;
     }
     return true;
 }
@@ -879,7 +894,11 @@ std::string ExtractJsonBlock(const std::string& json, const char* key, char open
     size_t start = pos;
     for (size_t i = pos; i < json.size(); i++) {
         char c = json[i];
-        if (c == '"' && (i == 0 || json[i - 1] != '\\')) {
+        if (c == '\\' && inStr) {
+            i++;
+            continue;
+        }
+        if (c == '"') {
             inStr = !inStr;
         } else if (!inStr) {
             if (c == openCh) depth++;
@@ -1004,14 +1023,14 @@ void PollDataFiles() {
         std::string txt = ReadFileText(tamaPath);
         if (!txt.empty()) {
             TamaData t;
-            t.level = static_cast<int>(ExtractJsonInt64(txt, "level", 1));
-            t.xp = static_cast<int>(ExtractJsonInt64(txt, "xp", 0));
-            t.xpNext = static_cast<int>(ExtractJsonInt64(txt, "xpNext", 100));
-            t.hunger = static_cast<int>(ExtractJsonInt64(txt, "hunger", 90));
-            t.mood = static_cast<int>(ExtractJsonInt64(txt, "mood", 90));
-            t.pets = static_cast<int>(ExtractJsonInt64(txt, "pets", 0));
-            t.feeds = static_cast<int>(ExtractJsonInt64(txt, "feeds", 0));
-            t.tasks = static_cast<int>(ExtractJsonInt64(txt, "tasks", 0));
+            t.level = std::clamp(static_cast<int>(ExtractJsonInt64(txt, "level", 1)), 1, 9999);
+            t.xp = std::max(0, static_cast<int>(ExtractJsonInt64(txt, "xp", 0)));
+            t.xpNext = std::max(50, static_cast<int>(ExtractJsonInt64(txt, "xpNext", 100)));
+            t.hunger = std::clamp(static_cast<int>(ExtractJsonInt64(txt, "hunger", 90)), 0, 100);
+            t.mood = std::clamp(static_cast<int>(ExtractJsonInt64(txt, "mood", 90)), 0, 100);
+            t.pets = std::max(0, static_cast<int>(ExtractJsonInt64(txt, "pets", 0)));
+            t.feeds = std::max(0, static_cast<int>(ExtractJsonInt64(txt, "feeds", 0)));
+            t.tasks = std::max(0, static_cast<int>(ExtractJsonInt64(txt, "tasks", 0)));
             t.lastUpdateMs = ExtractJsonInt64(txt, "lastUpdate", NowEpochMs());
             g_tamaData = t;
         }
@@ -1061,12 +1080,14 @@ void ApplyTamagotchiAction(bool isFeed) {
         g_overrideMsg2 = PackPhrase(g_activePack.pet2, g_activePack.ruPet2);
     }
 
-    g_tamaData.xpNext = 100 + (g_tamaData.level - 1) * 50;
+    g_tamaData.level = std::clamp(g_tamaData.level, 1, 9999);
+    g_tamaData.xp = std::max(0, g_tamaData.xp);
+    g_tamaData.xpNext = std::max(50, 100 + (g_tamaData.level - 1) * 50);
     bool leveledUp = false;
-    while (g_tamaData.xp >= g_tamaData.xpNext) {
+    while (g_tamaData.xp >= g_tamaData.xpNext && g_tamaData.level < 9999) {
         g_tamaData.xp -= g_tamaData.xpNext;
         g_tamaData.level += 1;
-        g_tamaData.xpNext = 100 + (g_tamaData.level - 1) * 50;
+        g_tamaData.xpNext = std::max(50, 100 + (g_tamaData.level - 1) * 50);
         g_tamaData.mood = 100;
         leveledUp = true;
     }
@@ -1121,7 +1142,9 @@ bool RunFromWindowThread(HWND window, RunFromWindowThreadProc callback, void* co
     DWORD tid = GetWindowThreadProcessId(window, nullptr);
     if (!tid) return false;
     if (tid == GetCurrentThreadId()) {
-        callback(context);
+        try {
+            callback(context);
+        } catch (...) {}
         return true;
     }
 
@@ -1149,7 +1172,9 @@ bool RunFromWindowThread(HWND window, RunFromWindowThreadProc callback, void* co
                         }
                     }
                     if (found) {
-                        found->callback(found->context);
+                        try {
+                            found->callback(found->context);
+                        } catch (...) {}
                     }
                 }
             }
@@ -1163,13 +1188,15 @@ bool RunFromWindowThread(HWND window, RunFromWindowThreadProc callback, void* co
         return false;
     }
 
-    SendMessageW(window, msg, 0, static_cast<LPARAM>(token));
+    DWORD_PTR sendRes = 0;
+    LRESULT sent = SendMessageTimeoutW(window, msg, 0, static_cast<LPARAM>(token),
+                                       SMTO_ABORTIFHUNG | SMTO_BLOCK, 3000, &sendRes);
     UnhookWindowsHookEx(hook);
     {
         std::lock_guard lock(g_callbackMutex);
         g_callbacks.erase(token);
     }
-    return true;
+    return sent != 0;
 }
 
 bool IsCurrentProcessWindow(HWND hwnd) {
@@ -1199,6 +1226,21 @@ HWND FindTargetTaskbarWindow(int monitorIndex) {
     return windows[idx];
 }
 
+bool IsReadableMemory(const void* ptr, size_t len) {
+    if (!ptr || len == 0) return false;
+    uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+    if (addr < 0x10000 || addr + len < addr) return false;
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!VirtualQuery(ptr, &mbi, sizeof(mbi))) return false;
+    if (mbi.State != MEM_COMMIT) return false;
+    if (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) return false;
+    constexpr DWORD kReadMask = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
+                                PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    if ((mbi.Protect & kReadMask) == 0) return false;
+    uintptr_t base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+    return (addr >= base) && ((addr - base + len) <= mbi.RegionSize);
+}
+
 XamlRoot GetTaskbarXamlRoot(HWND taskbarWindow) {
     if (!IsCurrentProcessWindow(taskbarWindow) ||
         !TaskbarHost_FrameHeight_Original || !RefCountBase_Decref_Original) {
@@ -1223,6 +1265,7 @@ XamlRoot GetTaskbarXamlRoot(HWND taskbarWindow) {
 
     void* sitePtr = taskBand;
     for (int i = 0;; i++) {
+        if (!IsReadableMemory(sitePtr, sizeof(void*))) return nullptr;
         if (*reinterpret_cast<void**>(sitePtr) == expectedVft) break;
         if (i == 20) return nullptr;
         sitePtr = reinterpret_cast<void**>(sitePtr) + 1;
@@ -1237,6 +1280,7 @@ XamlRoot GetTaskbarXamlRoot(HWND taskbarWindow) {
     if (!hostShared[0] || !hostShared[1]) return nullptr;
 
     const BYTE* code = reinterpret_cast<const BYTE*>(TaskbarHost_FrameHeight_Original);
+    if (!IsReadableMemory(code, 8)) return nullptr;
     size_t elemOffset = 0;
     if (code[0] == 0x48 && code[1] == 0x83 && code[2] == 0xEC &&
         code[4] == 0x48 && code[5] == 0x83 && code[6] == 0xC1 && code[7] <= 0x7F) {
@@ -1245,11 +1289,14 @@ XamlRoot GetTaskbarXamlRoot(HWND taskbarWindow) {
         return nullptr;
     }
 
-    auto* unk = *reinterpret_cast<::IUnknown**>(static_cast<BYTE*>(hostShared[0]) + elemOffset);
-    if (!unk) return nullptr;
+    const BYTE* unkSlot = static_cast<const BYTE*>(hostShared[0]) + elemOffset;
+    if (!IsReadableMemory(unkSlot, sizeof(void*))) return nullptr;
+    auto* unk = *reinterpret_cast<::IUnknown* const*>(unkSlot);
+    if (!IsReadableMemory(unk, sizeof(void*))) return nullptr;
     FrameworkElement fe{nullptr};
-    unk->QueryInterface(winrt::guid_of<FrameworkElement>(), winrt::put_abi(fe));
-    return fe ? fe.XamlRoot() : nullptr;
+    HRESULT hr = unk->QueryInterface(winrt::guid_of<FrameworkElement>(), winrt::put_abi(fe));
+    if (FAILED(hr) || !fe) return nullptr;
+    return fe.XamlRoot();
 }
 
 FrameworkElement FindDirectChildByName(DependencyObject parent, std::wstring_view name) {
@@ -1276,10 +1323,18 @@ FrameworkElement FindTaskbarFrameIn(FrameworkElement el) {
 // ---------------- Image Loading & Visual Updates ----------------
 
 std::wstring PathToFileUri(const std::wstring& winPath) {
+    wchar_t buf[2048]{};
+    DWORD len = static_cast<DWORD>(std::size(buf));
+    if (SUCCEEDED(UrlCreateFromPathW(winPath.c_str(), buf, &len, 0))) {
+        return std::wstring(buf, len);
+    }
     std::wstring out = L"file:///";
     for (wchar_t c : winPath) {
         if (c == L'\\') out.push_back(L'/');
         else if (c == L' ') out += L"%20";
+        else if (c == L'#') out += L"%23";
+        else if (c == L'?') out += L"%3F";
+        else if (c == L'%') out += L"%25";
         else out.push_back(c);
     }
     return out;
@@ -1324,15 +1379,16 @@ std::unique_ptr<Gdiplus::Bitmap> LoadStandaloneBitmapFromMemory(const std::wstri
     IStream* stream = SHCreateMemStream(reinterpret_cast<const BYTE*>(bytes.data()),
                                         static_cast<UINT>(bytes.size()));
     if (!stream) return nullptr;
+    struct StreamGuard { IStream* s; ~StreamGuard() { if (s) s->Release(); } } sGuard{stream};
     std::unique_ptr<Gdiplus::Bitmap> decoded(Gdiplus::Bitmap::FromStream(stream, FALSE));
     std::unique_ptr<Gdiplus::Bitmap> owned;
-    if (decoded && decoded->GetLastStatus() == Gdiplus::Ok && decoded->GetWidth() > 0 && decoded->GetHeight() > 0) {
+    if (decoded && decoded->GetLastStatus() == Gdiplus::Ok &&
+        decoded->GetWidth() > 0 && decoded->GetHeight() > 0 &&
+        decoded->GetWidth() <= 4096 && decoded->GetHeight() <= 4096) {
         owned = CloneBitmapRegion(decoded.get(), 0, 0,
                                   static_cast<int>(decoded->GetWidth()),
                                   static_cast<int>(decoded->GetHeight()));
     }
-    decoded.reset();
-    stream->Release();
     return owned;
 }
 
@@ -1342,7 +1398,7 @@ void AntiAliasGifFrameEdges(Gdiplus::Bitmap* bmp) {
     if (!bmp) return;
     int w = static_cast<int>(bmp->GetWidth());
     int h = static_cast<int>(bmp->GetHeight());
-    if (w < 3 || h < 3) return;
+    if (w < 3 || h < 3 || w > 4096 || h > 4096) return;
 
     Gdiplus::Rect rc(0, 0, w, h);
     Gdiplus::BitmapData bd{};
@@ -1350,6 +1406,11 @@ void AntiAliasGifFrameEdges(Gdiplus::Bitmap* bmp) {
                       PixelFormat32bppARGB, &bd) != Gdiplus::Ok) {
         return;
     }
+    struct UnlockGuard {
+        Gdiplus::Bitmap* b;
+        Gdiplus::BitmapData* d;
+        ~UnlockGuard() { if (b && d) b->UnlockBits(d); }
+    } uGuard{bmp, &bd};
 
     auto* scan0 = static_cast<BYTE*>(bd.Scan0);
     int stride = bd.Stride;
@@ -1453,7 +1514,6 @@ void AntiAliasGifFrameEdges(Gdiplus::Bitmap* bmp) {
             row[x * 4 + 3] = a0[static_cast<size_t>(y) * w + x];
         }
     }
-    bmp->UnlockBits(&bd);
 }
 
 // Gentle premultiplied-ARGB silhouette-only edge AA on final rendered overlay buffer
@@ -1524,10 +1584,11 @@ bool LoadGifPoseAnim(const std::wstring& gifPath, PoseAnim& outAnim, int fallbac
 
     IStream* stream = SHCreateMemStream(bytes.data(), static_cast<UINT>(bytes.size()));
     if (!stream) return false;
+    struct StreamGuard { IStream* s; ~StreamGuard() { if (s) s->Release(); } } sGuard{stream};
     std::unique_ptr<Gdiplus::Bitmap> gif(Gdiplus::Bitmap::FromStream(stream, FALSE));
-    if (!gif || gif->GetLastStatus() != Gdiplus::Ok || gif->GetWidth() == 0 || gif->GetHeight() == 0) {
-        gif.reset();
-        stream->Release();
+    if (!gif || gif->GetLastStatus() != Gdiplus::Ok ||
+        gif->GetWidth() == 0 || gif->GetHeight() == 0 ||
+        gif->GetWidth() > 4096 || gif->GetHeight() > 4096) {
         return false;
     }
 
@@ -1563,7 +1624,6 @@ bool LoadGifPoseAnim(const std::wstring& gifPath, PoseAnim& outAnim, int fallbac
         }
     }
     gif.reset();
-    stream->Release();
 
     if (outAnim.frames.empty()) return false;
     outAnim.width = imgW;
@@ -1889,6 +1949,19 @@ bool IsSafeSingleSegment(const std::wstring& s) {
     return true;
 }
 
+void CancelActiveWinHttp() {
+    HINTERNET req = nullptr, conn = nullptr, sess = nullptr;
+    {
+        std::lock_guard lock(g_httpMutex);
+        req = g_activeHttpRequest; g_activeHttpRequest = nullptr;
+        conn = g_activeHttpConnect; g_activeHttpConnect = nullptr;
+        sess = g_activeHttpSession; g_activeHttpSession = nullptr;
+    }
+    if (req) WinHttpCloseHandle(req);
+    if (conn) WinHttpCloseHandle(conn);
+    if (sess) WinHttpCloseHandle(sess);
+}
+
 bool HttpGetHttpsBytes(const std::wstring& url, std::string& outBytes, size_t maxBytes, std::wstring& outErr) {
     outBytes.clear();
     outErr.clear();
@@ -1921,22 +1994,50 @@ bool HttpGetHttpsBytes(const std::wstring& url, std::string& outBytes, size_t ma
     }
 
     WinHttpSetTimeouts(hSession, 8000, 10000, 10000, 20000);
+    {
+        std::lock_guard lock(g_httpMutex);
+        if (g_unloading) {
+            WinHttpCloseHandle(hSession);
+            outErr = L"Cancelled";
+            return false;
+        }
+        g_activeHttpSession = hSession;
+    }
 
     HINTERNET hConnect = WinHttpConnect(hSession, host.c_str(), uc.nPort, 0);
     if (!hConnect) {
-        WinHttpCloseHandle(hSession);
+        CancelActiveWinHttp();
         outErr = L"Connect failed";
         return false;
+    }
+    {
+        std::lock_guard lock(g_httpMutex);
+        if (g_unloading) {
+            WinHttpCloseHandle(hConnect);
+            CancelActiveWinHttp();
+            outErr = L"Cancelled";
+            return false;
+        }
+        g_activeHttpConnect = hConnect;
     }
 
     HINTERNET hRequest = WinHttpOpenRequest(hConnect, L"GET", path.c_str(), nullptr,
                                             WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
                                             WINHTTP_FLAG_SECURE);
     if (!hRequest) {
-        WinHttpCloseHandle(hConnect);
-        WinHttpCloseHandle(hSession);
+        CancelActiveWinHttp();
         outErr = L"OpenRequest failed";
         return false;
+    }
+    {
+        std::lock_guard lock(g_httpMutex);
+        if (g_unloading) {
+            WinHttpCloseHandle(hRequest);
+            CancelActiveWinHttp();
+            outErr = L"Cancelled";
+            return false;
+        }
+        g_activeHttpRequest = hRequest;
     }
 
     bool ok = false;
@@ -1985,9 +2086,7 @@ bool HttpGetHttpsBytes(const std::wstring& url, std::string& outBytes, size_t ma
         outErr = L"Network error";
     }
 
-    WinHttpCloseHandle(hRequest);
-    WinHttpCloseHandle(hConnect);
-    WinHttpCloseHandle(hSession);
+    CancelActiveWinHttp();
     return ok;
 }
 
@@ -2068,7 +2167,9 @@ void StartPackDownloadAsync(const std::wstring& repoBaseUrl, const std::wstring&
                       ru ? L"Скачиваю каталог…" : L"Fetching catalog…",
                       L"GitHub");
 
-    std::thread([baseUrl, want, ru]() {
+    std::lock_guard tlock(g_threadsMutex);
+    if (g_dlThread.joinable()) g_dlThread.join();
+    g_dlThread = std::thread([baseUrl, want, ru]() {
         auto guard = [&]() {
             g_dlRunning = false;
         };
@@ -2146,7 +2247,7 @@ void StartPackDownloadAsync(const std::wstring& repoBaseUrl, const std::wstring&
             SetDownloadStatus(false, L"", L"");
         }
         guard();
-    }).detach();
+    });
 }
 
 void ScanPacksInDir(const std::wstring& dir, std::unordered_set<std::wstring>& seenIds) {
@@ -2640,15 +2741,18 @@ void UpdateOverlayDrag() {
     // Prevent dragging into crowded taskbar button areas where the widget would auto-hide:
     // snap smoothly to the nearest available free position on ANY monitor's taskbar!
     if (GetSettingsCopy().hideOnTaskbarOverlap) {
-        Grid targetRoot = (targetTb == g_taskbarWindow) ? g_rootGrid : FindRootGridForTaskbar(targetTb);
-        if (targetRoot) {
-            int fallback = (targetTb == g_taskbarWindow) ? g_dragCurLeftOffset : newLeftLogical;
-            int safeLeft = FindNearestFreeLeftOffsetOn(targetRoot, newLeftLogical, fallback);
-            if (safeLeft != newLeftLogical) {
-                newLeftLogical = safeLeft;
-                clampedPhysX = tbRect.left + static_cast<int>(std::round(newLeftLogical * scale));
+        try {
+            HWND curTb = g_taskbarWindow.load();
+            Grid targetRoot = (targetTb == curTb) ? g_rootGrid : FindRootGridForTaskbar(targetTb);
+            if (targetRoot) {
+                int fallback = (targetTb == curTb) ? g_dragCurLeftOffset : newLeftLogical;
+                int safeLeft = FindNearestFreeLeftOffsetOn(targetRoot, newLeftLogical, fallback);
+                if (safeLeft != newLeftLogical) {
+                    newLeftLogical = safeLeft;
+                    clampedPhysX = tbRect.left + static_cast<int>(std::round(newLeftLogical * scale));
+                }
             }
-        }
+        } catch (...) {}
     }
 
     int lift = static_cast<int>(std::round(6.0 * scale));
@@ -2670,8 +2774,8 @@ void UpdateOverlayDrag() {
     g_lastOverlayY = physY;
 
     // Slide XAML speech bubble live in lockstep; when crossing to another monitor,
-    // seamlessly transfer the XAML host onto the target taskbar while preserving drag capture!
-    if (targetTb == g_taskbarWindow) {
+    // seamlessly transfer the XAML host via PostMessageW (never destroying timers inside Tick!)
+    if (targetTb == g_taskbarWindow.load()) {
         g_pendingDragReattachTb = nullptr;
         if (g_host) {
             g_host.Margin(Thickness{static_cast<double>(newLeftLogical), 0, 0, 0});
@@ -2680,8 +2784,10 @@ void UpdateOverlayDrag() {
             }
         }
     } else {
-        g_pendingDragReattachTb = targetTb;
-        if (g_animTimer && !g_animTimer.IsEnabled()) g_animTimer.Start();
+        if (g_pendingDragReattachTb != targetTb) {
+            g_pendingDragReattachTb = targetTb;
+            if (g_overlayWnd) PostMessageW(g_overlayWnd, WM_APP_DRAG_REATTACH, 0, 0);
+        }
         if (g_bubbleWrap) g_bubbleWrap.Visibility(Visibility::Collapsed);
     }
 }
@@ -2694,31 +2800,38 @@ void EndOverlayDrag(bool commit) {
         ReleaseCapture();
     }
 
+    HWND curTb = g_taskbarWindow.load();
     int finalLeft = commit ? g_dragCurLeftOffset : g_dragOrigLeftOffset;
     int finalMon = commit ? g_dragCurMonitor : g_dragOrigMonitor;
-    HWND finalTb = commit ? g_dragCurTaskbar : (g_dragOrigTaskbar ? g_dragOrigTaskbar : g_taskbarWindow);
+    HWND finalTb = commit ? g_dragCurTaskbar : (g_dragOrigTaskbar ? g_dragOrigTaskbar : curTb);
 
     if (commit && finalTb && GetSettingsCopy().hideOnTaskbarOverlap) {
-        Grid targetRoot = (finalTb == g_taskbarWindow) ? g_rootGrid : FindRootGridForTaskbar(finalTb);
-        if (targetRoot) {
-            int fallback = (finalTb == g_taskbarWindow) ? g_dragOrigLeftOffset : finalLeft;
-            finalLeft = FindNearestFreeLeftOffsetOn(targetRoot, finalLeft, fallback);
-        }
+        try {
+            Grid targetRoot = (finalTb == curTb) ? g_rootGrid : FindRootGridForTaskbar(finalTb);
+            if (targetRoot) {
+                int fallback = (finalTb == curTb) ? g_dragOrigLeftOffset : finalLeft;
+                finalLeft = FindNearestFreeLeftOffsetOn(targetRoot, finalLeft, fallback);
+            }
+        } catch (...) {}
     }
 
+    int whLeftSnap = -1;
+    int whMonSnap = -1;
     {
         std::lock_guard lock(g_settingsMutex);
         g_settings.leftOffset = finalLeft;
         g_settings.monitor = finalMon;
+        whLeftSnap = g_lastWhLeftSetting;
+        whMonSnap = g_lastWhMonSetting;
     }
     if (commit) {
-        SavePlacementJson(finalLeft, finalMon, g_lastWhLeftSetting, g_lastWhMonSetting);
+        SavePlacementJson(finalLeft, finalMon, whLeftSnap, whMonSnap);
     }
 
-    if (finalTb && finalTb != g_taskbarWindow) {
-        // Defer cross-monitor XAML re-attach out of OverlayWndProc onto the timer tick (100% crash-safe)
+    if (finalTb && finalTb != curTb) {
+        // Defer cross-monitor XAML re-attach via PostMessageW (100% crash-safe & non-reentrant)
         g_pendingMonitorReattach = true;
-        if (g_animTimer && !g_animTimer.IsEnabled()) g_animTimer.Start();
+        if (g_overlayWnd) PostMessageW(g_overlayWnd, WM_APP_REATTACH, 0, 0);
     } else {
         if (g_host) g_host.Margin(Thickness{static_cast<double>(finalLeft), 0, 0, 0});
         if (g_bubbleWrap && g_appMode == AppMode::Expanded) {
@@ -2730,8 +2843,24 @@ void EndOverlayDrag(bool commit) {
     }
 }
 
-LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+LRESULT OverlayWndProcInner(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
+        case WM_APP_REATTACH:
+            if (g_pendingMonitorReattach && !g_unloading) {
+                g_pendingMonitorReattach = false;
+                ApplyOnTaskbarThread(true);
+            }
+            return 0;
+
+        case WM_APP_DRAG_REATTACH:
+            if (g_isDragging && !g_unloading && g_pendingDragReattachTb &&
+                g_pendingDragReattachTb != g_taskbarWindow.load()) {
+                HWND nextTb = g_pendingDragReattachTb;
+                g_pendingDragReattachTb = nullptr;
+                ReattachXamlHostKeepOverlay(nextTb);
+            }
+            return 0;
+
         case WM_MOUSEACTIVATE:
             return MA_NOACTIVATE;
 
@@ -2837,11 +2966,29 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
+LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    try {
+        return OverlayWndProcInner(hwnd, msg, wParam, lParam);
+    } catch (...) {
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+}
+
+HINSTANCE GetCurrentModInstance() {
+    HMODULE hm = nullptr;
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                               GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCWSTR>(&GetCurrentModInstance), &hm) && hm) {
+        return hm;
+    }
+    return GetModuleHandleW(nullptr);
+}
+
 void DestroyOverlayWindow();
 
 void EnsureOverlayWindow() {
     if (g_overlayWnd && IsWindow(g_overlayWnd)) return;
-    HINSTANCE hInst = GetModuleHandleW(nullptr);
+    HINSTANCE hInst = GetCurrentModInstance();
     if (!g_overlayClassReg) {
         WNDCLASSEXW wc{};
         wc.cbSize = sizeof(wc);
@@ -2883,7 +3030,7 @@ void DestroyOverlayWindow() {
         g_overlayWnd = nullptr;
     }
     if (g_overlayClassReg) {
-        UnregisterClassW(kOverlayClass, GetModuleHandleW(nullptr));
+        UnregisterClassW(kOverlayClass, GetCurrentModInstance());
         g_overlayClassReg = false;
     }
     g_overlayMouseTracked = false;
@@ -3608,8 +3755,8 @@ void RenderOverlayPose(const std::wstring& poseKey, double bounceLogicalY) {
     RECT tbRect{};
     if (!GetWindowRect(g_taskbarWindow, &tbRect)) return;
 
-    int physW = std::max(1, static_cast<int>(std::round(logicalW * scale)));
-    int physH = std::max(1, static_cast<int>(std::round(logicalH * scale)));
+    int physW = std::clamp(static_cast<int>(std::round(logicalW * scale)), 1, 2048);
+    int physH = std::clamp(static_cast<int>(std::round(logicalH * scale)), 1, 2048);
     int physX = tbRect.left + static_cast<int>(std::round((cfg.leftOffset + dxLogical) * scale));
     int physY = tbRect.bottom - physH + static_cast<int>(std::round((bounceLogicalY + dyLogical) * scale));
 
@@ -4143,7 +4290,7 @@ void UpdateVisuals() {
 }
 
 void ApplyLayoutSettings() {
-    if (!g_host) return;
+    if (!g_host || g_isDragging) return;
     ModSettings cfg = GetSettingsCopy();
     g_host.Margin(Thickness{static_cast<double>(cfg.leftOffset), 0, 0, 0});
     PreloadPoseBitmaps();
@@ -4161,66 +4308,93 @@ void ApplyLayoutSettings() {
 }
 
 void RemoveWidgetOnUiThread(bool keepOverlay = false) {
-    try {
+    if (!keepOverlay && g_isDragging) {
+        g_isDragging = false;
+        g_pendingDragReattachTb = nullptr;
+        if (g_overlayWnd && GetCapture() == g_overlayWnd) {
+            ReleaseCapture();
+        }
+    }
+    auto safe = [](auto&& fn) {
+        try { fn(); } catch (...) {}
+    };
+    safe([&] {
         if (g_timer) {
             g_timer.Stop();
             if (g_timerToken.value) g_timer.Tick(g_timerToken);
-            g_timerToken = {};
-            g_timer = nullptr;
         }
+    });
+    g_timerToken = {};
+    g_timer = nullptr;
+
+    safe([&] {
         if (g_animTimer) {
             g_animTimer.Stop();
             if (g_animTimerToken.value) g_animTimer.Tick(g_animTimerToken);
-            g_animTimerToken = {};
-            g_animTimer = nullptr;
         }
-        if (g_rootGrid && g_rootSizeToken.value) {
-            g_rootGrid.SizeChanged(g_rootSizeToken);
-            g_rootSizeToken = {};
-        }
+    });
+    g_animTimerToken = {};
+    g_animTimer = nullptr;
+
+    safe([&] {
+        if (g_rootGrid && g_rootSizeToken.value) g_rootGrid.SizeChanged(g_rootSizeToken);
+    });
+    g_rootSizeToken = {};
+
+    safe([&] {
         if (g_petBox) {
             if (g_petEnterToken.value) g_petBox.PointerEntered(g_petEnterToken);
             if (g_petExitToken.value) g_petBox.PointerExited(g_petExitToken);
             if (g_petPressToken.value) g_petBox.PointerPressed(g_petPressToken);
         }
+    });
+    safe([&] {
         if (g_bubbleWrap) {
             if (g_bubbleEnterToken.value) g_bubbleWrap.PointerEntered(g_bubbleEnterToken);
             if (g_bubbleExitToken.value) g_bubbleWrap.PointerExited(g_bubbleExitToken);
             if (g_bubblePressToken.value) g_bubbleWrap.PointerPressed(g_bubblePressToken);
         }
+    });
+    safe([&] {
         if (g_btnPet) {
             if (g_btnPetEnterToken.value) g_btnPet.PointerEntered(g_btnPetEnterToken);
             if (g_btnPetExitToken.value) g_btnPet.PointerExited(g_btnPetExitToken);
             if (g_btnPetPressToken.value) g_btnPet.PointerPressed(g_btnPetPressToken);
         }
+    });
+    safe([&] {
         if (g_btnFeed) {
             if (g_btnFeedEnterToken.value) g_btnFeed.PointerEntered(g_btnFeedEnterToken);
             if (g_btnFeedExitToken.value) g_btnFeed.PointerExited(g_btnFeedExitToken);
             if (g_btnFeedPressToken.value) g_btnFeed.PointerPressed(g_btnFeedPressToken);
         }
+    });
+    safe([&] {
         if (g_host) {
             if (g_hostReleaseToken.value) g_host.PointerReleased(g_hostReleaseToken);
             if (g_hostTapToken.value) g_host.Tapped(g_hostTapToken);
             if (g_hostRightTapToken.value) g_host.RightTapped(g_hostRightTapToken);
             if (g_hostContextToken.value) g_host.ContextRequested(g_hostContextToken);
         }
-        if (g_rootGrid && g_rootUnloadedToken.value) {
-            g_rootGrid.Unloaded(g_rootUnloadedToken);
-        }
-        g_petEnterToken = g_petExitToken = g_petPressToken = {};
-        g_bubbleEnterToken = g_bubbleExitToken = g_bubblePressToken = {};
-        g_btnPetEnterToken = g_btnPetExitToken = g_btnPetPressToken = {};
-        g_btnFeedEnterToken = g_btnFeedExitToken = g_btnFeedPressToken = {};
-        g_hostReleaseToken = g_hostTapToken = g_hostRightTapToken = g_hostContextToken = {};
-        g_rootUnloadedToken = {};
+    });
+    safe([&] {
+        if (g_rootGrid && g_rootUnloadedToken.value) g_rootGrid.Unloaded(g_rootUnloadedToken);
+    });
+    g_petEnterToken = g_petExitToken = g_petPressToken = {};
+    g_bubbleEnterToken = g_bubbleExitToken = g_bubblePressToken = {};
+    g_btnPetEnterToken = g_btnPetExitToken = g_btnPetPressToken = {};
+    g_btnFeedEnterToken = g_btnFeedExitToken = g_btnFeedPressToken = {};
+    g_hostReleaseToken = g_hostTapToken = g_hostRightTapToken = g_hostContextToken = {};
+    g_rootUnloadedToken = {};
 
+    safe([&] {
         if (g_rootGrid && g_host) {
             uint32_t idx = 0;
             if (g_rootGrid.Children().IndexOf(g_host, idx)) {
                 g_rootGrid.Children().RemoveAt(idx);
             }
         }
-    } catch (...) {}
+    });
 
     if (!keepOverlay) {
         DestroyOverlayWindow();
@@ -4473,130 +4647,152 @@ bool InjectWidgetOnUiThread(FrameworkElement taskbarFrame, bool keepOverlay = fa
     }
     ApplyBubbleWidthVisual(g_currentBubbleWidth);
 
-    // Wire pointer events
+    // Wire pointer events (all wrapped in try/catch so WinRT errors never crash explorer.exe)
     g_petEnterToken = petBox.PointerEntered([](auto const&, auto const&) {
-        g_petBoxHovered = true;
-        if (g_appMode == AppMode::Collapsed) {
-            if (g_animTimer && !g_animTimer.IsEnabled()) g_animTimer.Start();
-        } else {
-            UpdateVisuals();
-        }
+        try {
+            g_petBoxHovered = true;
+            if (g_appMode == AppMode::Collapsed) {
+                if (g_animTimer && !g_animTimer.IsEnabled()) g_animTimer.Start();
+            } else {
+                UpdateVisuals();
+            }
+        } catch (...) {}
     });
     g_petExitToken = petBox.PointerExited([](auto const&, auto const&) {
-        g_petBoxHovered = false;
-        if (g_appMode == AppMode::Collapsed) {
-            if (g_animTimer && !g_animTimer.IsEnabled()) g_animTimer.Start();
-        } else {
-            UpdateVisuals();
-        }
+        try {
+            g_petBoxHovered = false;
+            if (g_appMode == AppMode::Collapsed) {
+                if (g_animTimer && !g_animTimer.IsEnabled()) g_animTimer.Start();
+            } else {
+                UpdateVisuals();
+            }
+        } catch (...) {}
     });
     g_petPressToken = petBox.PointerPressed([](auto const&, PointerRoutedEventArgs const& e) {
-        e.Handled(true);
-        auto pt = e.GetCurrentPoint(g_petBox);
-        bool rightClick = pt && pt.Properties().IsRightButtonPressed();
+        try {
+            e.Handled(true);
+            auto pt = e.GetCurrentPoint(g_petBox);
+            bool rightClick = pt && pt.Properties().IsRightButtonPressed();
 
-        if (g_poseAnims.empty()) {
-            ModSettings cfg = GetSettingsCopy();
-            StartPackDownloadAsync(cfg.packsRepoBaseUrl, cfg.packsDownloadPack);
+            if (g_poseAnims.empty()) {
+                ModSettings cfg = GetSettingsCopy();
+                StartPackDownloadAsync(cfg.packsRepoBaseUrl, cfg.packsDownloadPack);
+                UpdateVisuals();
+                return;
+            }
+            if (g_appMode == AppMode::Collapsed) {
+                StartExpandAnimation(true);
+                return;
+            }
+            if (g_appMode != AppMode::Expanded) return;
+
+            if (rightClick) {
+                StartCollapseAnimation(true);
+                return;
+            }
+            ApplyTamagotchiAction(false);
             UpdateVisuals();
-            return;
-        }
-        if (g_appMode == AppMode::Collapsed) {
-            StartExpandAnimation(true);
-            return;
-        }
-        if (g_appMode != AppMode::Expanded) return;
-
-        if (rightClick) {
-            StartCollapseAnimation(true);
-            return;
-        }
-        ApplyTamagotchiAction(false);
-        UpdateVisuals();
+        } catch (...) {}
     });
 
     g_bubbleEnterToken = bubbleWrap.PointerEntered([](auto const&, auto const&) {
-        g_bubbleHovered = true;
-        UpdateVisuals();
+        try {
+            g_bubbleHovered = true;
+            UpdateVisuals();
+        } catch (...) {}
     });
     g_bubbleExitToken = bubbleWrap.PointerExited([](auto const&, auto const&) {
-        g_bubbleHovered = false;
-        UpdateVisuals();
+        try {
+            g_bubbleHovered = false;
+            UpdateVisuals();
+        } catch (...) {}
     });
     g_bubblePressToken = bubbleWrap.PointerPressed([](auto const&, PointerRoutedEventArgs const& e) {
-        auto pt = e.GetCurrentPoint(g_bubbleWrap);
-        if (pt && pt.Properties().IsMiddleButtonPressed()) {
+        try {
+            auto pt = e.GetCurrentPoint(g_bubbleWrap);
+            if (pt && pt.Properties().IsMiddleButtonPressed()) {
+                e.Handled(true);
+                BeginOverlayDrag();
+                return;
+            }
+            if (g_poseAnims.empty()) {
+                e.Handled(true);
+                ModSettings cfg = GetSettingsCopy();
+                StartPackDownloadAsync(cfg.packsRepoBaseUrl, cfg.packsDownloadPack);
+                UpdateVisuals();
+                return;
+            }
+            if (g_actionsMode) return;
             e.Handled(true);
-            BeginOverlayDrag();
-            return;
-        }
-        if (g_poseAnims.empty()) {
-            e.Handled(true);
-            ModSettings cfg = GetSettingsCopy();
-            StartPackDownloadAsync(cfg.packsRepoBaseUrl, cfg.packsDownloadPack);
+            // Cycle idle pose immediately + force quota refresh
+            size_t idleCount = std::max<size_t>(1, g_activePack.idlePoses.size());
+            g_idlePoseIndex = static_cast<int>((g_idlePoseIndex + 1) % idleCount);
+            g_lastIdleSwitchTick = GetTickCount64();
+            TriggerQuotaRefresh(true);
             UpdateVisuals();
-            return;
-        }
-        if (g_actionsMode) return;
-        e.Handled(true);
-        // Cycle idle pose immediately + force quota refresh
-        size_t idleCount = std::max<size_t>(1, g_activePack.idlePoses.size());
-        g_idlePoseIndex = static_cast<int>((g_idlePoseIndex + 1) % idleCount);
-        g_lastIdleSwitchTick = GetTickCount64();
-        TriggerQuotaRefresh(true);
-        UpdateVisuals();
+        } catch (...) {}
     });
 
     g_btnPetEnterToken = btnPet.PointerEntered([](auto const&, auto const&) {
-        if (g_btnPet) g_btnPet.Background(SolidColorBrush(Color{0xFF, 0xFF, 0xCC, 0xE0}));
+        try { if (g_btnPet) g_btnPet.Background(SolidColorBrush(Color{0xFF, 0xFF, 0xCC, 0xE0})); } catch (...) {}
     });
     g_btnPetExitToken = btnPet.PointerExited([](auto const&, auto const&) {
-        if (g_btnPet) g_btnPet.Background(SolidColorBrush(Color{0xFF, 0xFF, 0xE6, 0xF0}));
+        try { if (g_btnPet) g_btnPet.Background(SolidColorBrush(Color{0xFF, 0xFF, 0xE6, 0xF0})); } catch (...) {}
     });
     g_btnPetPressToken = btnPet.PointerPressed([](auto const&, PointerRoutedEventArgs const& e) {
-        e.Handled(true);
-        ApplyTamagotchiAction(false);
-        UpdateVisuals();
-        RaiseOverlayTopmost();
+        try {
+            e.Handled(true);
+            ApplyTamagotchiAction(false);
+            UpdateVisuals();
+            RaiseOverlayTopmost();
+        } catch (...) {}
     });
 
     g_btnFeedEnterToken = btnFeed.PointerEntered([](auto const&, auto const&) {
-        if (g_btnFeed) g_btnFeed.Background(SolidColorBrush(Color{0xFF, 0xD4, 0xDE, 0xFF}));
+        try { if (g_btnFeed) g_btnFeed.Background(SolidColorBrush(Color{0xFF, 0xD4, 0xDE, 0xFF})); } catch (...) {}
     });
     g_btnFeedExitToken = btnFeed.PointerExited([](auto const&, auto const&) {
-        if (g_btnFeed) g_btnFeed.Background(SolidColorBrush(Color{0xFF, 0xE8, 0xEE, 0xFF}));
+        try { if (g_btnFeed) g_btnFeed.Background(SolidColorBrush(Color{0xFF, 0xE8, 0xEE, 0xFF})); } catch (...) {}
     });
     g_btnFeedPressToken = btnFeed.PointerPressed([](auto const&, PointerRoutedEventArgs const& e) {
-        e.Handled(true);
-        ApplyTamagotchiAction(true);
-        UpdateVisuals();
-        RaiseOverlayTopmost();
+        try {
+            e.Handled(true);
+            ApplyTamagotchiAction(true);
+            UpdateVisuals();
+            RaiseOverlayTopmost();
+        } catch (...) {}
     });
 
     // Block click-release / tap / right-click / context menu bubbling to the Windows taskbar
     g_hostReleaseToken = host.PointerReleased([](auto const&, PointerRoutedEventArgs const& e) {
-        e.Handled(true);
-        RaiseOverlayTopmost();
+        try {
+            e.Handled(true);
+            RaiseOverlayTopmost();
+        } catch (...) {}
     });
     g_hostTapToken = host.Tapped([](auto const&, TappedRoutedEventArgs const& e) {
-        e.Handled(true);
+        try { e.Handled(true); } catch (...) {}
     });
     g_hostRightTapToken = host.RightTapped([](auto const&, RightTappedRoutedEventArgs const& e) {
-        e.Handled(true);
+        try { e.Handled(true); } catch (...) {}
     });
     g_hostContextToken = host.ContextRequested([](auto const&, ContextRequestedEventArgs const& e) {
-        e.Handled(true);
+        try { e.Handled(true); } catch (...) {}
     });
 
     g_rootUnloadedToken = root.Unloaded([](auto const&, auto const&) {
-        RemoveWidgetOnUiThread();
-        if (!g_unloading) {
-            StartStartupAttachThread();
-        }
+        try {
+            RemoveWidgetOnUiThread();
+            if (!g_unloading) {
+                StartStartupAttachThread();
+            }
+        } catch (...) {}
     });
     g_rootSizeToken = root.SizeChanged([](auto const&, auto const&) {
-        if (g_petImage) g_petImage.Height(ResolvePetHeight(g_currentPoseKey));
-        ApplyBubbleWidthVisual(g_currentBubbleWidth);
+        try {
+            if (g_petImage) g_petImage.Height(ResolvePetHeight(g_currentPoseKey));
+            ApplyBubbleWidthVisual(g_currentBubbleWidth);
+        } catch (...) {}
     });
 
     root.Children().Append(host);
@@ -4605,91 +4801,82 @@ bool InjectWidgetOnUiThread(FrameworkElement taskbarFrame, bool keepOverlay = fa
     g_animTimer = DispatcherTimer();
     g_animTimer.Interval(std::chrono::milliseconds(16));
     g_animTimerToken = g_animTimer.Tick([](auto const&, auto const&) {
-        if (!g_bubble || g_unloading) {
-            if (g_animTimer) g_animTimer.Stop();
-            return;
-        }
-
-        if (g_pendingMonitorReattach) {
-            g_pendingMonitorReattach = false;
-            ApplyOnTaskbarThread(true);
-            return;
-        }
-        if (g_isDragging) {
-            if (g_pendingDragReattachTb && g_pendingDragReattachTb != g_taskbarWindow) {
-                HWND nextTb = g_pendingDragReattachTb;
-                g_pendingDragReattachTb = nullptr;
-                ReattachXamlHostKeepOverlay(nextTb);
+        try {
+            if (!g_bubble || g_unloading) {
+                if (g_animTimer) g_animTimer.Stop();
+                return;
             }
-            return;
-        }
-
-        if (g_appMode == AppMode::Collapsing || g_appMode == AppMode::Expanding) {
-            bool active = StepTransitionAnimation();
-            if (!active) {
-                UpdateVisuals();
-                if (g_appMode == AppMode::Collapsed) g_animTimer.Stop();
+            if (g_isDragging) {
+                return;
             }
-            return;
-        }
 
-        if (g_appMode == AppMode::Collapsed) {
-            double targetH = IsPetHovered() ? 1.0 : 0.0;
-            double diffH = targetH - g_starHoverAnim;
-            if (std::abs(diffH) < 0.02) {
-                g_starHoverAnim = targetH;
-                RenderCollapsedGeminiStar();
-                g_animTimer.Stop();
-            } else {
-                g_starHoverAnim += diffH * 0.25;
-                RenderCollapsedGeminiStar();
+            if (g_appMode == AppMode::Collapsing || g_appMode == AppMode::Expanding) {
+                bool active = StepTransitionAnimation();
+                if (!active) {
+                    UpdateVisuals();
+                    if (g_appMode == AppMode::Collapsed) g_animTimer.Stop();
+                }
+                return;
             }
-            return;
-        }
 
-        bool stillMoving = false;
-        if (g_swapAnimActive) {
-            if (StepSwapSparkleAnimation()) {
-                stillMoving = true;
-            } else {
-                UpdateVisuals();
+            if (g_appMode == AppMode::Collapsed) {
+                double targetH = IsPetHovered() ? 1.0 : 0.0;
+                double diffH = targetH - g_starHoverAnim;
+                if (std::abs(diffH) < 0.02) {
+                    g_starHoverAnim = targetH;
+                    RenderCollapsedGeminiStar();
+                    g_animTimer.Stop();
+                } else {
+                    g_starHoverAnim += diffH * 0.25;
+                    RenderCollapsedGeminiStar();
+                }
+                return;
             }
-        } else if (const PoseAnim* curAnim = FindPoseAnim(g_currentPoseKey)) {
-            if (curAnim->frames.size() > 1) {
-                stillMoving = true;
-                uint64_t nowTick = GetTickCount64();
-                if (nowTick >= g_nextFrameTick) {
-                    g_curFrameIdx = (g_curFrameIdx + 1) % curAnim->frames.size();
-                    uint32_t delay = (g_curFrameIdx < curAnim->delaysMs.size()) ? curAnim->delaysMs[g_curFrameIdx] : 100U;
-                    g_nextFrameTick = nowTick + delay;
-                    RenderOverlayPose(g_currentPoseKey, g_lastOverlayBounce);
+
+            bool stillMoving = false;
+            if (g_swapAnimActive) {
+                if (StepSwapSparkleAnimation()) {
+                    stillMoving = true;
+                } else {
+                    UpdateVisuals();
+                }
+            } else if (const PoseAnim* curAnim = FindPoseAnim(g_currentPoseKey)) {
+                if (curAnim->frames.size() > 1) {
+                    stillMoving = true;
+                    uint64_t nowTick = GetTickCount64();
+                    if (nowTick >= g_nextFrameTick) {
+                        g_curFrameIdx = (g_curFrameIdx + 1) % curAnim->frames.size();
+                        uint32_t delay = (g_curFrameIdx < curAnim->delaysMs.size()) ? curAnim->delaysMs[g_curFrameIdx] : 100U;
+                        g_nextFrameTick = nowTick + delay;
+                        RenderOverlayPose(g_currentPoseKey, g_lastOverlayBounce);
+                    }
                 }
             }
-        }
 
-        double diffB = g_targetBubbleWidth - g_currentBubbleWidth;
-        if (std::abs(diffB) < 0.7) {
-            g_currentBubbleWidth = g_targetBubbleWidth;
-        } else {
-            g_currentBubbleWidth += diffB * 0.24;
-            stillMoving = true;
-        }
-        ApplyBubbleWidthVisual(g_currentBubbleWidth);
-
-        if (g_petBox && GetSettingsCopy().overflowTaskbar) {
-            double diffP = g_targetPetBoxWidth - g_currentPetBoxWidth;
-            if (std::abs(diffP) < 0.7) {
-                g_currentPetBoxWidth = g_targetPetBoxWidth;
+            double diffB = g_targetBubbleWidth - g_currentBubbleWidth;
+            if (std::abs(diffB) < 0.7) {
+                g_currentBubbleWidth = g_targetBubbleWidth;
             } else {
-                g_currentPetBoxWidth += diffP * 0.24;
+                g_currentBubbleWidth += diffB * 0.24;
                 stillMoving = true;
             }
-            g_petBox.Width(g_currentPetBoxWidth);
-        }
+            ApplyBubbleWidthVisual(g_currentBubbleWidth);
 
-        if (!stillMoving) {
-            g_animTimer.Stop();
-        }
+            if (g_petBox && GetSettingsCopy().overflowTaskbar) {
+                double diffP = g_targetPetBoxWidth - g_currentPetBoxWidth;
+                if (std::abs(diffP) < 0.7) {
+                    g_currentPetBoxWidth = g_targetPetBoxWidth;
+                } else {
+                    g_currentPetBoxWidth += diffP * 0.24;
+                    stillMoving = true;
+                }
+                g_petBox.Width(g_currentPetBoxWidth);
+            }
+
+            if (!stillMoving) {
+                g_animTimer.Stop();
+            }
+        } catch (...) {}
     });
 
     // 250ms UI tick for smooth hover transitions, file change checks, and gentle bounce
@@ -4723,8 +4910,11 @@ bool ReattachXamlHostKeepOverlay(HWND targetTb) {
         if (!xr) return false;
         auto frame = FindTaskbarFrameIn(xr.Content().try_as<FrameworkElement>());
         if (!frame) return false;
-        g_taskbarWindow = targetTb;
-        return InjectWidgetOnUiThread(frame, /*keepOverlay=*/true);
+        if (InjectWidgetOnUiThread(frame, /*keepOverlay=*/true)) {
+            g_taskbarWindow.store(targetTb);
+            return true;
+        }
+        return false;
     } catch (...) {
         Wh_Log(L"ReattachXamlHostKeepOverlay exception: %08X", static_cast<unsigned>(winrt::to_hresult()));
         return false;
@@ -4736,8 +4926,9 @@ bool ApplyOnTaskbarThread(bool reattach) {
     HWND target = FindTargetTaskbarWindow(cfg.monitor);
     if (!target) return false;
 
-    if (reattach && g_taskbarWindow && g_taskbarWindow != target) {
-        RunFromWindowThread(g_taskbarWindow, [](void*) { RemoveWidgetOnUiThread(); }, nullptr);
+    HWND prevTb = g_taskbarWindow.load();
+    if (reattach && prevTb && prevTb != target) {
+        RunFromWindowThread(prevTb, [](void*) { RemoveWidgetOnUiThread(); }, nullptr);
     }
 
     struct Ctx {
@@ -4752,8 +4943,11 @@ bool ApplyOnTaskbarThread(bool reattach) {
             if (!xr) return;
             auto frame = FindTaskbarFrameIn(xr.Content().try_as<FrameworkElement>());
             if (!frame) return;
-            g_taskbarWindow = c->wnd;
+            HWND oldTb = g_taskbarWindow.exchange(c->wnd);
             c->ok = InjectWidgetOnUiThread(frame);
+            if (!c->ok) {
+                g_taskbarWindow.store(oldTb);
+            }
         } catch (...) {
             Wh_Log(L"InjectWidgetOnUiThread exception: %08X", static_cast<unsigned>(winrt::to_hresult()));
         }
@@ -4762,7 +4956,7 @@ bool ApplyOnTaskbarThread(bool reattach) {
     }
 
     if (ctx.ok) {
-        g_taskbarWindow = target;
+        g_taskbarWindow.store(target);
     }
     return ctx.ok;
 }
@@ -4770,7 +4964,9 @@ bool ApplyOnTaskbarThread(bool reattach) {
 void StartStartupAttachThread() {
     if (g_unloading) return;
     if (g_attachThreadRunning.exchange(true)) return;
-    std::thread([]() {
+    std::lock_guard tlock(g_threadsMutex);
+    if (g_attachThread.joinable()) g_attachThread.join();
+    g_attachThread = std::thread([]() {
         for (int attempt = 0; attempt < 90 && !g_unloading; attempt++) {
             for (int s = 0; s < 4 && !g_unloading; s++) {
                 Sleep(100);
@@ -4789,12 +4985,16 @@ void StartStartupAttachThread() {
             }
         }
         g_attachThreadRunning = false;
-    }).detach();
+    });
 }
 
 bool HookTaskbarDllSymbols() {
-    HMODULE mod = LoadLibraryExW(L"taskbar.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (!mod) return false;
+    HMODULE mod = GetModuleHandleW(L"taskbar.dll");
+    if (!mod) {
+        mod = LoadLibraryExW(L"taskbar.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!mod) return false;
+        g_loadedTaskbarDll = mod;
+    }
     WindhawkUtils::SYMBOL_HOOK hooks[] = {
         {{LR"(const CTaskBand::`vftable'{for `ITaskListWndSite'})"}, &CTaskBand_ITaskListWndSite_vftable},
         {{LR"(const CSecondaryTaskBand::`vftable'{for `ITaskListWndSite'})"}, &CSecondaryTaskBand_ITaskListWndSite_vftable},
@@ -4814,13 +5014,18 @@ BOOL Wh_ModInit() {
     InitPaths();
     LoadSettings();
     g_prevDownloadNowSetting = GetSettingsCopy().packsDownloadNow;
-    Gdiplus::GdiplusStartupInput gdipIn;
-    Gdiplus::GdiplusStartup(&g_gdiplusToken, &gdipIn, nullptr);
 
     if (!HookTaskbarDllSymbols()) {
         Wh_Log(L"taskbar.dll symbol hook failed");
+        if (g_loadedTaskbarDll) {
+            FreeLibrary(g_loadedTaskbarDll);
+            g_loadedTaskbarDll = nullptr;
+        }
         return FALSE;
     }
+
+    Gdiplus::GdiplusStartupInput gdipIn;
+    Gdiplus::GdiplusStartup(&g_gdiplusToken, &gdipIn, nullptr);
     return TRUE;
 }
 
@@ -4844,20 +5049,51 @@ void Wh_ModSettingsChanged() {
 
 void Wh_ModBeforeUninit() {
     g_unloading = true;
-    // Wait cleanly for any in-flight WinHTTP pack download or startup attach thread to exit before DLL unload
-    for (int i = 0; i < 100 && (g_dlRunning.load() || g_attachThreadRunning.load()); i++) {
-        Sleep(20);
+    CancelActiveWinHttp();
+
+    // Join all managed background threads cleanly before DLL unload (zero detached threads!)
+    std::thread dlT;
+    std::thread attachT;
+    {
+        std::lock_guard tlock(g_threadsMutex);
+        dlT = std::move(g_dlThread);
+        attachT = std::move(g_attachThread);
     }
-    if (g_taskbarWindow) {
-        RunFromWindowThread(g_taskbarWindow, [](void*) { RemoveWidgetOnUiThread(); }, nullptr);
+    if (dlT.joinable()) dlT.join();
+    if (attachT.joinable()) attachT.join();
+
+    bool cleaned = false;
+    HWND tb = g_taskbarWindow.exchange(nullptr);
+    if (tb && IsWindow(tb)) {
+        cleaned = RunFromWindowThread(tb, [](void*) { RemoveWidgetOnUiThread(); }, nullptr);
     }
-    g_taskbarWindow = nullptr;
+    if (!cleaned && g_overlayWnd && IsWindow(g_overlayWnd)) {
+        cleaned = RunFromWindowThread(g_overlayWnd, [](void*) { RemoveWidgetOnUiThread(); }, nullptr);
+    }
+    if (!cleaned) {
+        for (HWND w : GetAllTaskbarWindows()) {
+            if (RunFromWindowThread(w, [](void*) { RemoveWidgetOnUiThread(); }, nullptr)) {
+                cleaned = true;
+                break;
+            }
+        }
+    }
+    if (!cleaned) {
+        RemoveWidgetOnUiThread();
+    }
 }
 
 void Wh_ModUninit() {
+    // Guarantee all GDI+ Bitmaps are destroyed before GdiplusShutdown
+    g_poseBitmaps.clear();
+    g_poseAnims.clear();
     if (g_gdiplusToken) {
         Gdiplus::GdiplusShutdown(g_gdiplusToken);
         g_gdiplusToken = 0;
+    }
+    if (g_loadedTaskbarDll) {
+        FreeLibrary(g_loadedTaskbarDll);
+        g_loadedTaskbarDll = nullptr;
     }
     Wh_Log(L"Gemini-chan Taskbar Pet uninit");
 }
