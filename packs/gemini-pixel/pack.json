@@ -1,22 +1,36 @@
 {
   "id": "gemini-pixel",
   "name": "Gemini-chan (16-bit Pixel)",
-  "models": [
-    "gemini",
-    "neon",
-    "carbon",
-    "helium",
-    "hydrogen",
-    "orchestrator"
-  ],
+  "models": ["gemini", "neon", "carbon", "helium", "hydrogen", "orchestrator"],
   "priority": 12,
-  "peekScale": 0.84,
+  "peekScale": 0.82,
+  "layoutRefHeight": 84,
   "defaultFps": 8,
-  "idlePoses": [
-    "idle_peek",
-    "idle_lie",
-    "idle_sit"
-  ],
+  "idlePoses": ["idle_peek", "idle_lie", "idle_sit"],
+  "poseBubbleTrim": {
+    "idle_peek": 0.07,
+    "idle_lie": 0.13,
+    "sleeping": 0.08,
+    "thinking": 0.04,
+    "coding": 0.01,
+    "background": 0.01,
+    "done": 0.03,
+    "error": 0.01,
+    "petting": 0.06,
+    "eating": 0.03
+  },
+  "poseLayout": {
+    "idle_peek":  { "scale": 0.82, "dx": -4, "dy": -3, "bubbleDx":  -7 },
+    "idle_lie":   { "scale": 0.95, "dx": -5, "dy":  0, "bubbleDx": -16 },
+    "sleeping":   { "scale": 1.06, "dx": -1, "dy":  0, "bubbleDx":  -8 },
+    "thinking":   { "scale": 1.00, "dx": -2, "dy": -3, "bubbleDx":  -4 },
+    "coding":     { "scale": 1.05, "dx": -1, "dy":  2, "bubbleDx":  -1 },
+    "background": { "scale": 0.99, "dx":  0, "dy": -2, "bubbleDx":  -1 },
+    "done":       { "scale": 0.99, "dx": -1, "dy": -2, "bubbleDx":  -3 },
+    "error":      { "scale": 0.90, "dx":  0, "dy": -2, "bubbleDx":  -1 },
+    "petting":    { "scale": 1.09, "dx": -3, "dy":  0, "bubbleDx":  -6 },
+    "eating":     { "scale": 0.99, "dx": -1, "dy": -2, "bubbleDx":  -3 }
+  },
   "phrases": {
     "pet1": "Purr~ ♥ [16-bit]",
     "pet2": "+12 mood · +8 XP",
@@ -41,9 +55,5 @@
     "swap1": "Gemini-chan (16-bit) ★",
     "swap2": "Ретро пиксель-пак активен"
   },
-  "starColors": [
-    "#3CE6FF",
-    "#7B68FF",
-    "#FF6BE6"
-  ]
+  "starColors": ["#3CE6FF", "#7B68FF", "#FF6BE6"]
 }
