@@ -2,7 +2,7 @@
 // @id              gemini-chan-taskbar
 // @name            Gemini-chan Taskbar Pet
 // @description     Animated anime neko companion on the Windows 11 taskbar with Tamagotchi interactions, downloadable character packs, and optional Antigravity AI status & quota.
-// @version         1.7.3
+// @version         1.7.4
 // @author          denvizi
 // @github          https://github.com/denvizi
 // @homepage        https://github.com/denvizi/gemini-chan-taskbar
@@ -487,16 +487,20 @@ double g_targetLeanDeg = 0.0;
 double g_lastRenderedLeanDeg = 0.0;
 uint64_t g_hopStartTick = 0;
 uint64_t g_lastFxStepTick = 0;
+struct CursorSample {
+    int x = 0;
+    int y = 0;
+    uint64_t tick = 0;
+    bool onHead = false;
+};
+[[clang::no_destroy]] std::vector<CursorSample> g_cursorSamples;
 int g_lastMoveX = -9999;
 int g_lastMoveY = -9999;
 uint64_t g_lastMoveTick = 0;
-int g_lastMoveDirX = 0;
-int g_shakeFlips = 0;
-double g_shakeDist = 0.0;
-double g_rubDist = 0.0;
 uint64_t g_lastShakeTick = 0;
 uint64_t g_lastRubHeartTick = 0;
 uint64_t g_lastRubXpTick = 0;
+double g_rubDist = 0.0;
 uint32_t g_shakePhraseIdx = 0;
 uint64_t g_lastTodGreetTick = 0;
 
@@ -3000,132 +3004,13 @@ LRESULT OverlayWndProcInner(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 }
             }
             if (g_appMode == AppMode::Expanded && GetSettingsCopy().aliveReactions) {
-                int lx = static_cast<int>(static_cast<short>(LOWORD(lParam)));
-                int ly = static_cast<int>(static_cast<short>(HIWORD(lParam)));
-                uint64_t now = GetTickCount64();
-                if (g_lastMoveTick != 0 && (now - g_lastMoveTick) <= 550ULL) {
-                    int dx = lx - g_lastMoveX;
-                    int dy = ly - g_lastMoveY;
-                    double dist = std::hypot(static_cast<double>(dx), static_cast<double>(dy));
-
-                    // 1) Rapid horizontal shake -> startled/ticklish hop + '!' sparkle burst
-                    if (std::abs(dx) >= 6) {
-                        int dir = (dx > 0) ? 1 : -1;
-                        if (g_lastMoveDirX != 0 && dir != g_lastMoveDirX) {
-                            g_shakeFlips++;
-                            if (g_shakeFlips >= 2) g_rubDist = 0.0; // active shake suppresses gentle rub
-                        }
-                        g_lastMoveDirX = dir;
-                        g_shakeDist += std::abs(dx);
-                        if (g_shakeFlips >= 3 && g_shakeDist >= 48.0 && (now - g_lastShakeTick) > 3500ULL) {
-                            g_lastShakeTick = now;
-                            g_shakeFlips = 0;
-                            g_shakeDist = 0.0;
-                            g_rubDist = 0.0;
-                            g_hopStartTick = now;
-                            float hx = static_cast<float>(g_overlayPadLeft) + std::max(24, g_lastPetPhysW) * 0.5f;
-                            float hy = static_cast<float>(std::max(14, g_overlayPadTop));
-                            AliveParticle ex;
-                            ex.kind = AliveParticleKind::Exclaim;
-                            ex.x = hx + 8.0f;
-                            ex.y = hy;
-                            ex.vy = -18.0f;
-                            ex.size = 12.0f;
-                            ex.maxAge = 0.85f;
-                            ex.color = Gdiplus::Color(255, 255, 105, 155);
-                            if (g_particles.size() < 24) g_particles.push_back(ex);
-                            for (int i = 0; i < 4 && g_particles.size() < 24; i++) {
-                                AliveParticle sp;
-                                sp.kind = AliveParticleKind::Sparkle;
-                                float ang = -2.6f + i * 0.65f;
-                                sp.x = hx;
-                                sp.y = hy + 4.0f;
-                                sp.vx = std::cos(ang) * 34.0f;
-                                sp.vy = std::sin(ang) * 28.0f - 12.0f;
-                                sp.size = 6.5f;
-                                sp.maxAge = 0.72f;
-                                sp.color = g_activePack.starColors[i % 3];
-                                g_particles.push_back(sp);
-                            }
-                            static constexpr const wchar_t* kEnShake[3] = {
-                                L"Hey, don't scare me!", L"H-hey, that tickles!", L"Whoa, what happened?!"
-                            };
-                            static constexpr const wchar_t* kRuShake[3] = {
-                                L"Эй, не пугай так!", L"Ой, щекотно же!", L"Ого, что случилось?!"
-                            };
-                            uint32_t idx = (g_shakePhraseIdx++) % 3U;
-                            g_overrideMsg1 = Tr(kEnShake[idx], kRuShake[idx]);
-                            g_overrideMsg2 = Tr(L"My ears are sensitive~", L"У меня чувствительные ушки~");
-                            g_overrideMsgUntil = now + 2400ULL;
-                            g_wakeUntilTick = now + 12000ULL;
-                            if (g_animTimer && !g_animTimer.IsEnabled()) g_animTimer.Start();
-                            UpdateVisuals();
-                        }
-                    }
-
-                    // 2) Gentle slow head-rub over upper 55% of sprite (suppressed during fast movement / shake)
-                    if (g_shakeFlips < 2 &&
-                        ly >= g_overlayPadTop && ly <= g_overlayPadTop + static_cast<int>(std::max(40, g_lastPetPhysH) * 0.55) &&
-                        dist > 1.0 && dist <= 12.0) {
-                        g_rubDist += dist;
-                        if (g_rubDist >= 160.0 && (now - g_lastRubHeartTick) > 420ULL) {
-                            g_rubDist = 0.0;
-                            g_lastRubHeartTick = now;
-                            if (g_particles.size() < 24) {
-                                AliveParticle hrt;
-                                hrt.kind = AliveParticleKind::Heart;
-                                hrt.x = static_cast<float>(lx) + static_cast<float>((static_cast<int>(now % 13) - 6));
-                                hrt.y = static_cast<float>(ly) - 4.0f;
-                                hrt.vx = static_cast<float>((static_cast<int>((now / 7) % 15) - 7)) * 1.4f;
-                                hrt.vy = -26.0f;
-                                hrt.size = 7.5f + static_cast<float>(now % 3);
-                                hrt.maxAge = 0.95f;
-                                hrt.color = (now % 2 == 0)
-                                    ? Gdiplus::Color(255, 255, 107, 157)
-                                    : Gdiplus::Color(255, 255, 145, 188);
-                                g_particles.push_back(hrt);
-                            }
-                            g_overridePose = L"petting";
-                            g_overridePoseUntil = now + 2200ULL;
-                            g_wakeUntilTick = now + 12000ULL;
-                            if ((now - g_lastRubXpTick) > 6500ULL) {
-                                g_lastRubXpTick = now;
-                                g_tamaData.mood = std::clamp(g_tamaData.mood + 3, 0, 100);
-                                g_tamaData.xp += 2;
-                                g_tamaData.xpNext = std::max(50, 100 + (std::clamp(g_tamaData.level, 1, 9999) - 1) * 50);
-                                if (g_tamaData.xp >= g_tamaData.xpNext && g_tamaData.level < 9999) {
-                                    g_tamaData.xp -= g_tamaData.xpNext;
-                                    g_tamaData.level += 1;
-                                    g_tamaData.xpNext = std::max(50, 100 + (g_tamaData.level - 1) * 50);
-                                }
-                                g_tamaData.lastUpdateMs = NowEpochMs();
-                                SaveTamagotchi();
-                                g_overrideMsg1 = Tr(L"Purr~ ♡", L"Мурр~ ♡");
-                                g_overrideMsg2 = Tr(L"Right behind the ears~", L"За ушками самое то~");
-                                g_overrideMsgUntil = now + 2000ULL;
-                            }
-                            if (g_animTimer && !g_animTimer.IsEnabled()) g_animTimer.Start();
-                            UpdateVisuals();
-                        }
-                    }
-                } else {
-                    g_shakeFlips = 0;
-                    g_shakeDist = 0.0;
-                    g_rubDist = 0.0;
-                    g_lastMoveDirX = 0;
-                }
-                g_lastMoveX = lx;
-                g_lastMoveY = ly;
-                g_lastMoveTick = now;
+                if (g_animTimer && !g_animTimer.IsEnabled()) g_animTimer.Start();
             }
             return 0;
 
         case WM_MOUSELEAVE:
             g_overlayMouseTracked = false;
-            g_shakeFlips = 0;
-            g_shakeDist = 0.0;
             g_rubDist = 0.0;
-            g_lastMoveDirX = 0;
             if (!g_isDragging && g_overlayHovered) {
                 g_overlayHovered = false;
                 if (g_appMode == AppMode::Collapsed) {
@@ -3979,6 +3864,173 @@ bool GetTimeOfDayGreeting(std::wstring& outL1, std::wstring& outL2) {
         return true;
     }
     return false;
+}
+
+// Polling-rate-independent gesture detector (runs at 60 FPS while cursor is near Gemini-chan):
+// - Fast horizontal shake (>= 3 reversals & >= 450 px/s in 550ms window) works even if cursor swings outside sprite!
+// - Gentle head-rub (60..340 px/s strictly on upper head) spawns hearts & petting purr without conflicting with shake!
+bool PollAliveCursorGestures(double scale) {
+    if (!g_overlayWnd || !IsWindowVisible(g_overlayWnd) || g_appMode != AppMode::Expanded || g_isDragging) {
+        g_cursorSamples.clear();
+        g_rubDist = 0.0;
+        return false;
+    }
+    RECT ovR{};
+    POINT pt{};
+    if (!GetWindowRect(g_overlayWnd, &ovR) || !GetCursorPos(&pt)) return false;
+
+    int petLeft = ovR.left + g_overlayPadLeft;
+    int petTop = ovR.top + g_overlayPadTop;
+    int petW = std::max(24, g_lastPetPhysW);
+    int petH = std::max(24, g_lastPetPhysH);
+    double cx = petLeft + petW * 0.5;
+    double cy = petTop + petH * 0.5;
+
+    bool nearPet = (std::abs(pt.x - cx) <= 160.0 * scale) &&
+                   (pt.y >= (petTop - 90.0 * scale)) && (pt.y <= (ovR.bottom + 20.0 * scale));
+    if (!nearPet) {
+        g_cursorSamples.clear();
+        g_rubDist = 0.0;
+        return false;
+    }
+
+    uint64_t now = GetTickCount64();
+    bool onHead = (pt.x >= petLeft && pt.x <= petLeft + petW &&
+                   pt.y >= petTop && pt.y <= petTop + static_cast<int>(petH * 0.56));
+
+    // Record sample at ~25ms resolution (immune to 125Hz vs 1000Hz mouse polling differences!)
+    if (g_cursorSamples.empty() || (now - g_cursorSamples.back().tick) >= 22ULL) {
+        g_cursorSamples.push_back(CursorSample{pt.x, pt.y, now, onHead});
+    }
+    while (!g_cursorSamples.empty() && (now - g_cursorSamples.front().tick) > 550ULL) {
+        g_cursorSamples.erase(g_cursorSamples.begin());
+    }
+
+    if (g_cursorSamples.size() >= 3) {
+        // 1) Measure total distance, speed (px/s), and horizontal direction reversals with >= 14px segment hysteresis
+        double totalDist = 0.0;
+        int flips = 0;
+        int curDir = 0;
+        int anchorX = g_cursorSamples.front().x;
+        double minSeg = 14.0 * scale;
+
+        for (size_t i = 1; i < g_cursorSamples.size(); i++) {
+            double ddx = static_cast<double>(g_cursorSamples[i].x - g_cursorSamples[i - 1].x);
+            double ddy = static_cast<double>(g_cursorSamples[i].y - g_cursorSamples[i - 1].y);
+            totalDist += std::hypot(ddx, ddy);
+
+            int sx = g_cursorSamples[i].x - anchorX;
+            if (std::abs(sx) >= minSeg) {
+                int dir = (sx > 0) ? 1 : -1;
+                if (curDir != 0 && dir != curDir) {
+                    flips++;
+                }
+                curDir = dir;
+                anchorX = g_cursorSamples[i].x;
+            }
+        }
+
+        uint64_t spanMs = std::max<uint64_t>(40ULL, g_cursorSamples.back().tick - g_cursorSamples.front().tick);
+        double speedPxSec = (totalDist * 1000.0) / static_cast<double>(spanMs);
+
+        // 1) Rapid shake -> startled hop + '!' sparkle burst (works across & right in front of Gemini-chan!)
+        if (flips >= 3 && speedPxSec >= 420.0 * scale && (now - g_lastShakeTick) > 3200ULL) {
+            g_lastShakeTick = now;
+            g_cursorSamples.clear();
+            g_rubDist = 0.0;
+            g_hopStartTick = now;
+            float hx = static_cast<float>(g_overlayPadLeft) + petW * 0.5f;
+            float hy = static_cast<float>(std::max(14, g_overlayPadTop));
+            AliveParticle ex;
+            ex.kind = AliveParticleKind::Exclaim;
+            ex.x = hx + 8.0f;
+            ex.y = hy;
+            ex.vy = -18.0f;
+            ex.size = 12.0f;
+            ex.maxAge = 0.85f;
+            ex.color = Gdiplus::Color(255, 255, 105, 155);
+            if (g_particles.size() < 24) g_particles.push_back(ex);
+            for (int i = 0; i < 4 && g_particles.size() < 24; i++) {
+                AliveParticle sp;
+                sp.kind = AliveParticleKind::Sparkle;
+                float ang = -2.6f + i * 0.65f;
+                sp.x = hx;
+                sp.y = hy + 4.0f;
+                sp.vx = std::cos(ang) * 34.0f;
+                sp.vy = std::sin(ang) * 28.0f - 12.0f;
+                sp.size = 6.5f;
+                sp.maxAge = 0.72f;
+                sp.color = g_activePack.starColors[i % 3];
+                g_particles.push_back(sp);
+            }
+            static constexpr const wchar_t* kEnShake[3] = {
+                L"Hey, don't scare me!", L"H-hey, that tickles!", L"Whoa, what happened?!"
+            };
+            static constexpr const wchar_t* kRuShake[3] = {
+                L"Эй, не пугай так!", L"Ой, щекотно же!", L"Ого, что случилось?!"
+            };
+            uint32_t idx = (g_shakePhraseIdx++) % 3U;
+            g_overrideMsg1 = Tr(kEnShake[idx], kRuShake[idx]);
+            g_overrideMsg2 = Tr(L"My ears are sensitive~", L"У меня чувствительные ушки~");
+            g_overrideMsgUntil = now + 2400ULL;
+            g_wakeUntilTick = now + 12000ULL;
+            UpdateVisuals();
+            return true;
+        }
+
+        // 2) Gentle head-rub -> only when moving smoothly on her head (55..320 px/s, not shaking!)
+        if (onHead && flips < 2 && speedPxSec >= 55.0 * scale && speedPxSec <= 320.0 * scale) {
+            const auto& prev = g_cursorSamples[g_cursorSamples.size() - 2];
+            const auto& cur = g_cursorSamples.back();
+            if (prev.onHead && (now - g_lastMoveTick) >= 20ULL) {
+                g_lastMoveTick = now;
+                g_rubDist += std::hypot(static_cast<double>(cur.x - prev.x), static_cast<double>(cur.y - prev.y));
+                if (g_rubDist >= 110.0 * scale && (now - g_lastRubHeartTick) > 480ULL) {
+                    g_rubDist = 0.0;
+                    g_lastRubHeartTick = now;
+                    int lx = pt.x - ovR.left;
+                    int ly = pt.y - ovR.top;
+                    if (g_particles.size() < 24) {
+                        AliveParticle hrt;
+                        hrt.kind = AliveParticleKind::Heart;
+                        hrt.x = static_cast<float>(lx) + static_cast<float>((static_cast<int>(now % 13) - 6));
+                        hrt.y = static_cast<float>(ly) - 4.0f;
+                        hrt.vx = static_cast<float>((static_cast<int>((now / 7) % 15) - 7)) * 1.4f;
+                        hrt.vy = -26.0f;
+                        hrt.size = 7.5f + static_cast<float>(now % 3);
+                        hrt.maxAge = 0.95f;
+                        hrt.color = (now % 2 == 0)
+                            ? Gdiplus::Color(255, 255, 107, 157)
+                            : Gdiplus::Color(255, 255, 145, 188);
+                        g_particles.push_back(hrt);
+                    }
+                    g_overridePose = L"petting";
+                    g_overridePoseUntil = now + 2200ULL;
+                    g_wakeUntilTick = now + 12000ULL;
+                    if ((now - g_lastRubXpTick) > 6500ULL) {
+                        g_lastRubXpTick = now;
+                        g_tamaData.mood = std::clamp(g_tamaData.mood + 3, 0, 100);
+                        g_tamaData.xp += 2;
+                        g_tamaData.xpNext = std::max(50, 100 + (std::clamp(g_tamaData.level, 1, 9999) - 1) * 50);
+                        if (g_tamaData.xp >= g_tamaData.xpNext && g_tamaData.level < 9999) {
+                            g_tamaData.xp -= g_tamaData.xpNext;
+                            g_tamaData.level += 1;
+                            g_tamaData.xpNext = std::max(50, 100 + (g_tamaData.level - 1) * 50);
+                        }
+                        g_tamaData.lastUpdateMs = NowEpochMs();
+                        SaveTamagotchi();
+                        g_overrideMsg1 = Tr(L"Purr~ ♡", L"Мурр~ ♡");
+                        g_overrideMsg2 = Tr(L"Right behind the ears~", L"За ушками самое то~");
+                        g_overrideMsgUntil = now + 2000ULL;
+                    }
+                    UpdateVisuals();
+                }
+            }
+        } else if (speedPxSec > 340.0 * scale) {
+            g_rubDist = 0.0;
+        }
+    }
+    return true; // keep 60 FPS timer alive while cursor is in the proximity zone
 }
 
 bool HasActiveAliveOverlayFx() {
@@ -5172,6 +5224,7 @@ void RemoveWidgetOnUiThread(bool keepOverlay = false) {
     g_shortcutsLeaveTick = 0;
     g_shortcutsSignature.clear();
     g_particles.clear();
+    g_cursorSamples.clear();
     g_flyStar.active = false;
     g_curLeanDeg = 0.0;
     g_targetLeanDeg = 0.0;
@@ -5639,11 +5692,14 @@ bool InjectWidgetOnUiThread(FrameworkElement taskbarFrame, bool keepOverlay = fa
 
             bool stillMoving = false;
             bool needFxRedraw = false;
-            if (GetSettingsCopy().aliveReactions && HasActiveAliveOverlayFx()) {
+            if (GetSettingsCopy().aliveReactions) {
                 UINT dpi = g_taskbarWindow ? GetDpiForWindow(g_taskbarWindow) : 96;
                 if (dpi < 96) dpi = 96;
                 double sc = static_cast<double>(dpi) / 96.0;
-                if (StepAliveOverlayFx(sc, std::max(64, g_lastOverlayW), g_overlayPadTop)) {
+                if (PollAliveCursorGestures(sc)) {
+                    stillMoving = true;
+                }
+                if (HasActiveAliveOverlayFx() && StepAliveOverlayFx(sc, std::max(64, g_lastOverlayW), g_overlayPadTop)) {
                     stillMoving = true;
                     needFxRedraw = true;
                 }
