@@ -2,7 +2,7 @@
 // @id              gemini-chan-taskbar
 // @name            Gemini-chan Taskbar Pet
 // @description     Animated anime neko companion on the Windows 11 taskbar with Tamagotchi interactions, downloadable character packs, and optional Antigravity AI status & quota.
-// @version         1.7.6
+// @version         1.7.7
 // @author          denvizi
 // @github          https://github.com/denvizi
 // @homepage        https://github.com/denvizi/gemini-chan-taskbar
@@ -3093,8 +3093,14 @@ LRESULT OverlayWndProcInner(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
 
         case WM_RBUTTONUP:
-            if (!g_isDragging && g_appMode == AppMode::Expanded) {
-                StartCollapseAnimation(true);
+            if (!g_isDragging) {
+                if (g_appMode == AppMode::Expanded) {
+                    StartCollapseAnimation(true);
+                } else if (g_appMode == AppMode::Collapsed) {
+                    g_shortcutsMode = !g_shortcutsMode;
+                    g_shortcutsLeaveTick = 0;
+                    UpdateVisuals();
+                }
             }
             return 0;
 
@@ -4809,13 +4815,43 @@ void UpdateVisuals() {
         return;
     }
 
-    // Collapsed mode: gentle breathing Gemini star icon
+    // Collapsed mode: gentle breathing Gemini star icon (+ optional quick shortcuts bubble on RMB / Ctrl+hover)
     if (g_appMode == AppMode::Collapsed) {
         g_starBreathPhase += 0.22;
         if (g_starBreathPhase > 6.28318) g_starBreathPhase -= 6.28318;
-        if (g_bubbleWrap) g_bubbleWrap.Visibility(Visibility::Collapsed);
         if (g_petBox) g_petBox.Width(56.0);
         if (g_petImage) g_petImage.Visibility(Visibility::Collapsed);
+
+        bool anyHov = IsPetHovered() || g_bubbleHovered;
+        bool ctrlDown = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+        if (cfg.shortcutsTrigger != L"right_click" && anyHov && ctrlDown) {
+            g_shortcutsMode = true;
+            g_shortcutsLeaveTick = 0;
+        } else if (g_shortcutsMode) {
+            if (anyHov) {
+                g_shortcutsLeaveTick = 0;
+            } else if (g_shortcutsLeaveTick == 0) {
+                g_shortcutsLeaveTick = nowTick;
+            } else if (nowTick - g_shortcutsLeaveTick > 520ULL) {
+                g_shortcutsMode = false;
+                g_shortcutsLeaveTick = 0;
+            }
+        }
+
+        if (g_shortcutsMode && g_shortcutsBox && g_bubbleWrap) {
+            RefreshShortcutsUi(false);
+            if (g_normalBox) g_normalBox.Visibility(Visibility::Collapsed);
+            if (g_actionsBox) g_actionsBox.Visibility(Visibility::Collapsed);
+            g_shortcutsBox.Visibility(Visibility::Visible);
+            g_bubbleWrap.Opacity(1.0);
+            g_bubbleWrap.Visibility(Visibility::Visible);
+            UpdateBubbleTargetWidth();
+            ApplyBubbleWidthVisual(g_currentBubbleWidth);
+        } else {
+            if (g_shortcutsBox) g_shortcutsBox.Visibility(Visibility::Collapsed);
+            if (g_bubbleWrap) g_bubbleWrap.Visibility(Visibility::Collapsed);
+        }
+
         RenderCollapsedGeminiStar();
         return;
     }
@@ -5526,7 +5562,13 @@ bool InjectWidgetOnUiThread(FrameworkElement taskbarFrame, bool keepOverlay = fa
                 return;
             }
             if (g_appMode == AppMode::Collapsed) {
-                StartExpandAnimation(true);
+                if (rightClick) {
+                    g_shortcutsMode = !g_shortcutsMode;
+                    g_shortcutsLeaveTick = 0;
+                    UpdateVisuals();
+                } else {
+                    StartExpandAnimation(true);
+                }
                 return;
             }
             if (g_appMode != AppMode::Expanded) return;
@@ -5568,7 +5610,7 @@ bool InjectWidgetOnUiThread(FrameworkElement taskbarFrame, bool keepOverlay = fa
                 UpdateVisuals();
                 return;
             }
-            if (rightClick && GetSettingsCopy().shortcutsTrigger == L"right_click") {
+            if (rightClick && (g_appMode == AppMode::Collapsed || GetSettingsCopy().shortcutsTrigger == L"right_click")) {
                 e.Handled(true);
                 g_shortcutsMode = !g_shortcutsMode;
                 g_shortcutsLeaveTick = 0;
@@ -5701,15 +5743,30 @@ bool InjectWidgetOnUiThread(FrameworkElement taskbarFrame, bool keepOverlay = fa
             }
 
             if (g_appMode == AppMode::Collapsed) {
+                bool stillAnim = false;
                 double targetH = IsPetHovered() ? 1.0 : 0.0;
                 double diffH = targetH - g_starHoverAnim;
                 if (std::abs(diffH) < 0.02) {
                     g_starHoverAnim = targetH;
-                    RenderCollapsedGeminiStar();
-                    g_animTimer.Stop();
                 } else {
                     g_starHoverAnim += diffH * 0.25;
-                    RenderCollapsedGeminiStar();
+                    stillAnim = true;
+                }
+                RenderCollapsedGeminiStar();
+
+                if (g_shortcutsMode) {
+                    double diffB = g_targetBubbleWidth - g_currentBubbleWidth;
+                    if (std::abs(diffB) < 0.7) {
+                        g_currentBubbleWidth = g_targetBubbleWidth;
+                    } else {
+                        g_currentBubbleWidth += diffB * 0.24;
+                        stillAnim = true;
+                    }
+                    ApplyBubbleWidthVisual(g_currentBubbleWidth);
+                }
+
+                if (!stillAnim) {
+                    g_animTimer.Stop();
                 }
                 return;
             }
